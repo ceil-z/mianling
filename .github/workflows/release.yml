@@ -1,0 +1,97 @@
+name: Universal extension release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python scripts/run_unit_tests.py
+      - name: Build one ZIP and checksum
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            python scripts/build_release.py --tag "$GITHUB_REF_NAME"
+          else
+            python scripts/build_release.py
+          fi
+      - id: matrix
+        name: Load native Blender test targets
+        shell: bash
+        run: |
+          python -c 'import json; print("include="+json.dumps(json.load(open("docs/test-matrix.json"))))' >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: universal-release
+          path: dist/*
+          if-no-files-found: error
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+
+  blender:
+    needs: build
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include: ${{ fromJSON(needs.build.outputs.include) }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 35
+    name: Blender ${{ matrix.blender }} / ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/download-artifact@v4
+        with:
+          name: universal-release
+          path: dist
+      - name: Validate, install and enable/disable extension using native Blender
+        shell: bash
+        run: |
+          set -o pipefail
+          python scripts/blender_smoke_runner.py --version "${{ matrix.blender }}" --platform "${{ matrix.platform }}" --package dist 2>&1 | tee blender-smoke.log
+      - name: Save smoke log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: smoke-${{ matrix.platform }}-${{ matrix.blender }}
+          path: blender-smoke.log
+          if-no-files-found: warn
+
+  draft-release:
+    needs: [build, blender]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.MIANLING_PUBLIC_RELEASE_APPROVED == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: python scripts/release_gate.py
+      - uses: actions/download-artifact@v4
+        with:
+          name: universal-release
+          path: dist
+      - name: Create a draft pre-release for manual approval
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          # Never publish a release automatically or overwrite an existing release.
+          gh release create "$GITHUB_REF_NAME" dist/ai_face_prep-*.zip dist/SHA256SUMS.txt \
+            --verify-tag --draft --prerelease \
+            --title "MianLing ${GITHUB_REF_NAME} — Preview" --notes-file docs/RELEASE_NOTES.md

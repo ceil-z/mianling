@@ -1,0 +1,18 @@
+schema_version = "1.0.0"
+id = "ai_face_prep"
+version = "3.1.4"
+name = "面灵 · AI 面部修复与动画"
+tagline = "AI 面部修复、自动绑定、表情烘焙与面捕"
+maintainer = "AI Modeling Studio"
+type = "add-on"
+tags = ["Animation", "Rigging", "3D View"]
+blender_version_min = "4.2.0"
+# Pure Python using Blender bundled NumPy; no platform wheels.
+# No platforms list: a single universal extension ZIP.
+# See docs/COMPATIBILITY.md for unverified targets.
+license = ["SPDX:GPL-3.0-or-later"]
+copyright = ["2020 Fynn Braren"]
+
+[permissions]
+network = "可选：用户配置的 AI API 请求及实时面部动作捕捉"
+files = "读写用户选择的资源、动画、预设、贴图和诊断报告"

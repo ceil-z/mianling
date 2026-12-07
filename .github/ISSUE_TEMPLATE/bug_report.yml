@@ -1,0 +1,44 @@
+name: Bug report / 问题反馈
+description: Report a reproducible MianLing problem
+title: "[Bug] "
+body:
+  - type: input
+    id: version
+    attributes:
+      label: MianLing and Blender exact versions / 版本
+      placeholder: "3.1.4 / Blender 4.5.17"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS and CPU architecture / 系统和架构
+      placeholder: "Windows 11 x64 / macOS Apple Silicon"
+    validations:
+      required: true
+  - type: dropdown
+    id: stage
+    attributes:
+      label: Stage / 阶段
+      options:
+        - Install / 安装
+        - Diagnose / 诊断
+        - Eyes / 眼部
+        - Mouth / 口部
+        - Rig and bake / 绑定烘焙
+        - Mocap / 面捕
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction steps / 复现步骤
+      description: Remove API keys, personal paths and other sensitive details.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual / 预期和实际效果
+    validations:
+      required: true
