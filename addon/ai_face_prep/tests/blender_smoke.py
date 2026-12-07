@@ -25,7 +25,10 @@ for _ in range(2):
     pkg = importlib.import_module(name)
     backend = importlib.import_module(name + ".mianling")
     assert backend.is_registered()
-    assert bpy.context.preferences.addons[name].preferences.bl_idname == name
+    # The RNA instance property ``preferences.bl_idname`` returns an internal
+    # value on some Blender versions (e.g. 5.x); check the registered class
+    # attribute instead, which must equal the add-on module name.
+    assert type(bpy.context.preferences.addons[name].preferences).bl_idname == name
     assert hasattr(bpy.types.Scene, "ai_face_prep")
     assert hasattr(bpy.types.Scene, "mianling_face_objects")
     for op in ("generate_rig", "smart_bind", "append_action_to_mianling_rig",
