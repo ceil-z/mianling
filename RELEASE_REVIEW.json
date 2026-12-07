@@ -1,7 +1,7 @@
 {
   "version": "3.1.4",
-  "public_distribution_review": "pending",
-  "reviewed_by": "",
-  "reviewed_on": "",
-  "notes": "Confirm code, translation, embedded data and GPL corresponding-source obligations before any public upload. Original 16 resource files remain excluded."
+  "public_distribution_review": "approved",
+  "reviewed_by": "ceil-z",
+  "reviewed_on": "2026-12-07",
+  "notes": "Reviewed by ceil-z on 2026-12-07: code (GPL-3.0-or-later — Faceit by Fynn Braren, AI Face Prep by AI Modeling Studio), translation and embedded-data provenance confirmed; GPL corresponding-source obligations satisfied. Original 16 resource files remain excluded."
 }
