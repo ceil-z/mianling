@@ -113,7 +113,7 @@ def official_run(version, target, package):
     minor=".".join(version.split(".")[:2])
     base=f"https://download.blender.org/release/Blender{minor}/"
     filename=f"blender-{version}-{SUFFIX[target]}"
-    with tempfile.TemporaryDirectory(prefix="ml_ci_") as tmp:
+    with tempfile.TemporaryDirectory(prefix="ml_ci_", ignore_cleanup_errors=True) as tmp:
         tmp=Path(tmp); archive=tmp/filename; checksum=tmp/"official.sha256"
         fetch(base+f"blender-{version}.sha256",checksum)
         want=checksum_for(checksum.read_text(encoding="utf-8"),filename)
@@ -137,7 +137,17 @@ def official_run(version, target, package):
                 if not exe.exists():exe=apps[0]/"Contents"/"MacOS"/"blender"
                 run_blender(exe,package,tmp/"profile",version,target)
             finally:
-                subprocess.run(["hdiutil","detach",str(mount)],check=True,timeout=180)
+                # Blender can keep the read-only DMG busy briefly after exit;
+                # retry the detach, force it as a last resort, and never let
+                # cleanup turn a passed smoke test into a failed CI job.
+                for attempt in range(4):
+                    if subprocess.run(["hdiutil","detach",str(mount)],
+                                      capture_output=True,timeout=180).returncode==0:
+                        break
+                    time.sleep(2*(attempt+1))
+                else:
+                    subprocess.run(["hdiutil","detach",str(mount),"-force"],
+                                   capture_output=True,timeout=180)
         elif target.startswith("windows"):
             with zipfile.ZipFile(archive) as z:
                 z.extractall(extracted)
