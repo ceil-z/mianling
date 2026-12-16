@@ -1,3 +1,5 @@
+> 历史记录：本文件为 3.1.4 候选的本地构建报告；3.2.5 的变更与验证范围见 docs/RELEASE_NOTES.md、addon/ai_face_prep/TEST_REPORT.md 与 docs/COMPATIBILITY.md。
+
 # 本次本地构建记录 / Local build report
 
 - Baseline: original MianLing 3.1.4 local archive.

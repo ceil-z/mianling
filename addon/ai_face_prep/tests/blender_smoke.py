@@ -8,9 +8,9 @@ import importlib
 
 candidates = [m.__name__ for m in addon_utils.modules(refresh=True)
               if m.__name__.rsplit(".", 1)[-1] == "ai_face_prep"
-              and tuple(getattr(m, "bl_info", {}).get("version", ())) == (3, 1, 4)]
+              and tuple(getattr(m, "bl_info", {}).get("version", ())) == (3, 2, 5)]
 if len(candidates) != 1:
-    raise RuntimeError("Install exactly one ai_face_prep 3.1.4 first: " + repr(candidates))
+    raise RuntimeError("Install exactly one ai_face_prep 3.2.5 first: " + repr(candidates))
 name = candidates[0]
 # Leave a user's original Faceit enabled if it is already installed and enabled.
 original_enabled = sorted(a.module for a in bpy.context.preferences.addons

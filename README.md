@@ -1,25 +1,33 @@
-# 面灵 · MianLing 3.1.4
+# 面灵 · MianLing 3.2.5
 
 **AI 面部修复、自动绑定、ARKit 表情与面捕 | Universal Blender extension**
 
 [English](README.en.md) · [安装与资源](docs/INSTALL.md) · [兼容性](docs/COMPATIBILITY.md) · [发布流程](docs/PUBLISH.md) · [版本说明](docs/RELEASE_NOTES.md)
 
-> 预发行候选：基于 3.1.4 本地版整理。发布权审查尚未完成，跨平台 Blender 实机测试尚未运行。不要将此候选仓库或未核实的资源公开上传。
+> 预发行候选：基于 3.2.5 写实真人适配版整理。3.2.5 的公开分发审查仍待维护者确认，新的原生 Blender CI 矩阵尚未运行。不要将此候选仓库或未核实的资源公开上传。
 
 ## 功能
 - AI/本地几何分析、眼球与眼睑修复、PBR 贴图生成。
+- 写实真人适配：贴图眼裂/虹膜/唇线投影分析、贴图眼裂开口、眼球充满眼裂、眼睑包裹、球面眨眼、下唇权重修复。
 - 口腔深度修复、圆润人类牙齿、圆润立体舌形及原始睫毛保护。
 - 内置面灵独立引擎；具备合法资源后可进行面部绑定、ARKit 52 表情烘焙及面捕。
-- 保留骨骼/蒙皮和旧工程保护机制；新几何请在原模型副本上重新生成。
+- 保留骨骼/蒙皮和旧工程保护机制；写实模型的眼部/口腔/下颌几何需从原始 GLB 副本重新执行步骤 1–4。已绑定工程可点“2. 精修已绑定眼球”应用眼球刚性校正、球面眨眼与内唇贴图修正。
+- 云端 AI 请求遵守 Blender 全局在线访问设置；系统代理失效时自动尝试直连并给出中文诊断。
 
 ## 安装
-1. 从 GitHub Releases（发布后）获取 `ai_face_prep-3.1.4.zip`，不是 GitHub 自动生成的 Source code ZIP。
+1. 从 GitHub Releases（发布后）获取 `ai_face_prep-3.2.5.zip`，不是 GitHub 自动生成的 Source code ZIP。
 2. Blender 4.2+ → 编辑 → 偏好设置 → 插件 → 从磁盘安装，选中 ZIP，无需解压。
 3. 启用面灵，在 3D 视图按 N。只保留一份面灵启用，不需卸载原 Faceit。
-4. 如需绑定/烘焙，在面灵偏好设置的「面部动画资源目录」选择合法取得的 Faceit 2.3.73 `resources` 目录。公开候选包不包含原绑定资源。
+4. 如需绑定/烘焙，在面灵偏好设置的「面部动画资源目录」选择合法取得的 Faceit 2.3.73 `resources` 目录。公开候选包不包含原绑定资源（16 项原资源清单见 `ASSET_INVENTORY.csv`）。
 
 Windows、Apple Silicon Mac、Intel Mac（Blender 4.x）及适用的 ARM64 平台共用这一份安装包；无需额外安装 Python、pip、NumPy 或外部 Faceit 插件。
 **这是架构无关的打包方案，不是所有 Blender 版本功能均验证通过的承诺。** 详见兼容性文档。
+
+## 写实模型使用要点
+- 从未修复的原始 GLB 副本依次执行步骤 1–4；“模型类型”保持自动识别或手动选择写实真人（修改后需重新执行第 1 步诊断）。
+- 写实贴图眼的睫毛处理保持“自动”会保留原画睫毛线；需要程序化睫毛时手动选择“沿用睫毛重建”。
+- 3.2.4/3.2.5 的眼睑包裹、眼区局部细分与下颌权重属于几何生成结果，已修复或已烘焙的模型需从原始 GLB 副本重新生成。
+- 模拟环境与 Blender 实机行为可能存在差异，已知残留（左嘴角张嘴小尖角、左眼内眼角小楔形）见 `TEST_REPORT.md`；请用原始模型副本在 Blender 实机验收。
 
 ## 手机面部捕捉（Android / iOS）
 
@@ -44,7 +52,7 @@ python -m pip install -r requirements-dev.txt
 python scripts/run_unit_tests.py
 python scripts/build_release.py
 ```
-构建需 Python 3.11+，输出 `dist/ai_face_prep-3.1.4.zip` 与校验文件；插件 ID 保持 `ai_face_prep`。
+构建需 Python 3.11+，输出 `dist/ai_face_prep-3.2.5.zip` 与校验文件；插件 ID 保持 `ai_face_prep`。
 `Source checks` 工作流测试 Python 3.11/3.13；`Universal extension release` 使用真实官方 Blender 包进行注册冒烟测试。
 tag 与 manifest 不一致时拒绝构建。只有审查通过、矩阵全部通过且维护者显式批准后才创建草稿 Release，仍需手动发布。
 

@@ -129,6 +129,8 @@ def _load_or_run_analysis(context: bpy.types.Context, mesh_obj: bpy.types.Object
     if not matching or saved.get("afp_plan_token")!=token:
         props.plan_json=""
     data=analyze_face_mesh(mesh_obj)
+    from ..core.model_adaptation import apply_style_override
+    apply_style_override(data,getattr(props,"model_style","AUTO"),props.character_prompt)
     data["afp_plan_token"]=token
     props.analysis_json=json.dumps(data,ensure_ascii=False)
     return data
@@ -236,6 +238,16 @@ def _oral_status(stats):
     return msg
 
 
+def _painted_summary(analysis):
+    pf=analysis.get("painted_features") or {}
+    if not pf.get("available"):
+        return ""
+    style={"realistic":"写实","stylized":"卡通"}.get(analysis.get("style_class"),"自动")
+    eyes="眼裂√" if pf.get("eyes_used") else "眼裂×"
+    lips="唇线√" if pf.get("mouth_used") else "唇线×"
+    return f" | 贴图特征：{eyes} {lips} | 风格：{style}"
+
+
 def _get_tex_settings(context: bpy.types.Context):
     prefs = get_preferences(context)
     res = int(prefs.texture_resolution) if prefs else 1024
@@ -278,6 +290,7 @@ class AIFACEPREP_OT_AnalyzeAndPlan(bpy.types.Operator):
             plan, status = _load_or_build_plan(context, analysis, force_ai=True)
             props = context.scene.ai_face_prep
             props.lip_parting_mm = float(plan["anatomy"]["lip_parting_mm"])
+            status = status + _painted_summary(analysis)
             props.status_message = status
             self.report({"INFO"}, f"诊断完成：{status}")
             return {"FINISHED"}
@@ -318,6 +331,38 @@ class AIFACEPREP_OT_RepairEyes(bpy.types.Operator):
                 msg = ("眼材质精修完成" if changed else "眼材质已是当前方案") + (
                     f"：虹膜直径比 {opt['geometry_iris_ratio']:.3f}→{opt['optical_iris_ratio']:.3f}"
                     f"；{opt.get('pupil_shape','round')}；原网格、表情、绑定不变")
+                # 3.2.2 repairs that are safe on baked projects (no topology change).
+                from ..core.mianling_bridge import sanitize_eyeball_shape_keys
+                from ..core.mouth_repair import clean_inner_lip_uvs
+                eye_rep = sanitize_eyeball_shape_keys(analysis)
+                if eye_rep:
+                    n_fix = sum(int(r.get("neutralized", 0)) + int(r.get("rebuilt_gaze", 0)) for r in eye_rep.values())
+                    off = max(float(r.get("max_removed_offset", 0.0)) for r in eye_rep.values())
+                    msg += f" | 眼球形态键刚性校正：{n_fix} 项（最大移除位移 {off*1000:.1f}mm）"
+                if mesh_obj.get("afp_mouth_repaired"):
+                    n_uv = clean_inner_lip_uvs(mesh_obj, float(analysis.get("forward_sign", -1.0)))
+                    if n_uv:
+                        msg += f" | 内唇贴图修正 {n_uv} 角点"
+                # 3.2.3: spherical blink + jaw tear check on already baked projects.
+                if mesh_obj.data.shape_keys is not None:
+                    from ..core.mianling_bridge import apply_spherical_blink, _restore_measured_jaw
+                    blink = apply_spherical_blink(mesh_obj, analysis)
+                    if blink:
+                        msg += " | 球面眨眼已重建（%s）" % "/".join(sorted(blink))
+                    if mesh_obj.get("afp_mouth_repaired") and mesh_obj.data.shape_keys.key_blocks.get("jawOpen"):
+                        if "afp_prefer_measured_jaw" not in mesh_obj:
+                            mesh_obj["afp_prefer_measured_jaw"] = bool(
+                                analysis.get("style_class") == "realistic"
+                                or (analysis.get("painted_features") or {}).get("mouth_used"))
+                        parts = [mesh_obj] + [o for o in (context.scene.objects.get(n) for n in
+                                 ("AI_Upper_Teeth", "AI_Lower_Teeth", "AI_Tongue")) if o is not None]
+                        try:
+                            _restore_measured_jaw(mesh_obj, parts, context.scene)
+                            dmg = _saved_json(mesh_obj.get("afp_jaw_damage", ""))
+                            if dmg.get("torn") or mesh_obj.get("afp_prefer_measured_jaw"):
+                                msg += " | jawOpen 已改用实测下颌旋转（消除下唇撕裂）"
+                        except Exception as exc:
+                            msg += f" | jawOpen 保持原样（{exc}）"
                 props.status_message = msg
                 self.report({"INFO"}, msg)
                 return {"FINISHED"}
@@ -330,6 +375,10 @@ class AIFACEPREP_OT_RepairEyes(bpy.types.Operator):
             context.scene.ai_face_prep.analysis_json = json.dumps(analysis, ensure_ascii=False)
             st = result["stats"]
             msg = f"眼部修复完成：移除旧眼面 {st['deleted_faces']}，修复粘连点 {st['relaxed_verts']}，生成 AI_Eye_L/R"
+            if st.get("painted_apertures"):
+                msg += "（按贴图眼裂轮廓开口，保留原画睫毛线）"
+            if st.get("painted_preserved"):
+                msg += "（纯贴图彩绘眼按原样保留，眼球部件隐藏于头部内）"
             context.scene.ai_face_prep.status_message = msg
             self.report({"INFO"}, msg)
             return {"FINISHED"}
@@ -516,6 +565,7 @@ class AIFACEPREP_OT_OneClickAll(bpy.types.Operator):
             # 1. Analyze & AI Plan
             analysis = _load_or_run_analysis(context, mesh_obj, force=True)
             plan, ai_status = _load_or_build_plan(context, analysis, force_ai=True)
+            ai_status = ai_status + _painted_summary(analysis)
             if props.override_lip_parting:
                 plan["anatomy"]["lip_parting_mm"] = float(props.lip_parting_mm)
             else:
@@ -531,6 +581,9 @@ class AIFACEPREP_OT_OneClickAll(bpy.types.Operator):
             # 3. Repair Eyes & Mouth
             eye_res = repair_eyes_and_generate_eyeballs(mesh_obj, analysis, plan, eye_material=mats["eye"])
             _mark_stage(context, mesh_obj, plan, "eyes")
+            # Persist the eye stage now: if the mouth stage stops, step 3 can be rerun alone.
+            props.analysis_json = json.dumps(analysis, ensure_ascii=False)
+            props.plan_json = json.dumps(plan, ensure_ascii=False)
             mouth_res = repair_mouth_and_generate_oral_assets(
                 mesh_obj,
                 analysis,
@@ -574,7 +627,12 @@ class AIFACEPREP_OT_OneClickAll(bpy.types.Operator):
             return {"FINISHED"}
         except Exception as e:
             traceback.print_exc()
-            self.report({"ERROR"}, f"一键全流程执行失败: {e}")
+            if mesh_obj.get("afp_eyes_repaired") and not mesh_obj.get("afp_mouth_repaired"):
+                msg = f"眼部已完成并保留；口部未修改。{e}　可检查后单独执行第3步，再执行第4步。"
+            else:
+                msg = f"一键全流程执行失败: {e}"
+            props.status_message = msg
+            self.report({"ERROR"}, msg)
             return {"CANCELLED"}
 
 

@@ -18,7 +18,7 @@ class AIFACEPREP_PT_MainPanel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         props = context.scene.ai_face_prep
-        layout.label(text="面灵 · 3.1.4 舌形与原始睫毛保护版", icon="INFO")
+        layout.label(text="面灵 · 3.2.5 写实真人适配版", icon="INFO")
         from ..mianling.core.mianling_data import missing_binding_resources
         missing_assets = missing_binding_resources(context)
         if missing_assets:
@@ -36,6 +36,7 @@ class AIFACEPREP_PT_MainPanel(bpy.types.Panel):
         box.prop(props, "iris_description")
         box.prop(props, "teeth_description")
         box.prop(props, "tongue_description")
+        box.prop(props, "model_style")
         box.prop(props, "eyelash_mode")
 
         # One-click full pipeline button
@@ -115,8 +116,19 @@ class AIFACEPREP_PT_MainPanel(bpy.types.Panel):
                     eye_r = data["eyes"]["R"]["mode"]
                     mouth_m = data["mouth"]["mode"]
                     info.label(text=f"身体骨架: {body_arm} | 采样肤色: {skin_hex}")
-                    info.label(text=f"眼部: L={eye_l}, R={eye_r}")
-                    info.label(text=f"口部: {mouth_m}")
+                    mode_names = {"painted_sealed": "贴图眼裂开口", "separate_eye_island": "独立眼球",
+                                  "sealed_mesh": "封闭估算", "tripo_hemisphere_welded": "半球眼(粘连)",
+                                  "tripo_hemisphere_detached": "半球眼(分离)"}
+                    mouth_names = {"sealed_mesh": "封闭嘴唇", "tripo_cavity_fused_teeth": "闭合唇+内腔",
+                                   "open_cavity_needs_assets": "开放口腔"}
+                    info.label(text=f"眼部: L={mode_names.get(eye_l, eye_l)}, R={mode_names.get(eye_r, eye_r)}")
+                    info.label(text=f"口部: {mouth_names.get(mouth_m, mouth_m)}")
+                    pf = data.get("painted_features") or {}
+                    if pf.get("available"):
+                        style = {"realistic": "写实", "stylized": "卡通"}.get(data.get("style_class"), "未定")
+                        info.label(text="风格: %s | 贴图眼裂 %s(%.0f%%) | 贴图唇线 %s(%.0f%%)" % (
+                            style, "已用" if pf.get("eyes_used") else "未用", 100 * pf.get("eyes_confidence", 0),
+                            "已用" if pf.get("mouth_used") else "未用", 100 * pf.get("mouth_confidence", 0)))
                     for issue in data.get("issues_detected", [])[:4]:
                         self._draw_wrapped_text(info, f"• {issue}")
                 except Exception:

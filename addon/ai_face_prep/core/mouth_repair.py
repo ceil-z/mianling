@@ -458,7 +458,9 @@ def _flood_clear_existing_cavity(
     # Strict vertical & depth guard: stay well above chin underside, below nose, and IN FRONT OF neck!
     z_lo = max(z_chin + 0.045 * head_h, mouth_z - 0.16 * head_h)
     z_hi = mouth_z + 0.14 * head_h
-    max_cav_depth = min(0.42 * head_d, 0.38 * head_h)
+    # 3.2.7: cover the full original cavity bag (Tripo/Meshy bags can reach ~0.44*head_d deep);
+    # leftover deep bag walls otherwise get jawOpen weights and swing up into the open mouth roof.
+    max_cav_depth = min(0.50 * head_d, 0.48 * head_h)
     back_limit_fwd = (lip_outer_y * forward_sign) - max_cav_depth
 
     # 1. Seed from interior mouth boundary edges (Thanos 52-vert broken teeth OR Boy 28-vert upper teeth plate)
@@ -560,6 +562,155 @@ def _flood_clear_existing_cavity(
         _delete_faces_local(bm, stray_flaps)
 
     return deleted_faces
+
+
+def _edge_face_pairs(e) -> List[Tuple[bmesh.types.BMFace, bmesh.types.BMFace]]:
+    """Face pairs that should stay connected across edge e.
+
+    A manifold edge joins its two faces. Across a non-manifold edge (3+ faces, typical of
+    fused AI lip corners) only the most continuous pairs are kept: consistent winding first,
+    then the smallest bend. The odd fold faces end up in their own fan and get ripped.
+    """
+    lf = list(e.link_faces)
+    if len(lf) < 2:
+        return []
+    if len(lf) == 2:
+        return [(lf[0], lf[1])]
+    a, b = e.verts[0], e.verts[1]
+
+    def direction(f):
+        for lp in f.loops:
+            if lp.edge == e:
+                return 1 if lp.vert == a else -1
+        return 0
+
+    dirs = {f: direction(f) for f in lf}
+    cands = []
+    for i in range(len(lf)):
+        for j in range(i + 1, len(lf)):
+            fi, fj = lf[i], lf[j]
+            consistent = dirs[fi] != 0 and dirs[fi] == -dirs[fj]
+            cands.append(((1.0 if consistent else 0.0) + float(fi.normal.dot(fj.normal)), fi, fj))
+    cands.sort(key=lambda t: -t[0])
+    used: Set[bmesh.types.BMFace] = set()
+    pairs = []
+    for _score, fi, fj in cands:
+        if fi in used or fj in used:
+            continue
+        used.add(fi)
+        used.add(fj)
+        pairs.append((fi, fj))
+    return pairs
+
+
+def _manifold_fans(v) -> List[List[bmesh.types.BMFace]]:
+    """Group the faces around v into fans joined across manifold edges and the best
+    continuous pairs of non-manifold edges."""
+    faces = list(v.link_faces)
+    fset = set(faces)
+    nbr: Dict[bmesh.types.BMFace, List[bmesh.types.BMFace]] = {f: [] for f in faces}
+    for e in v.link_edges:
+        for fa, fb in _edge_face_pairs(e):
+            if fa in fset and fb in fset:
+                nbr[fa].append(fb)
+                nbr[fb].append(fa)
+    seen: Set[bmesh.types.BMFace] = set()
+    groups: List[List[bmesh.types.BMFace]] = []
+    for f in faces:
+        if f in seen:
+            continue
+        grp = []
+        stack = [f]
+        seen.add(f)
+        while stack:
+            g = stack.pop()
+            grp.append(g)
+            for h in nbr[g]:
+                if h not in seen:
+                    seen.add(h)
+                    stack.append(h)
+        groups.append(grp)
+    return groups
+
+
+def _rip_vertex_fans(bm, v) -> int:
+    """Give every extra fan around v its own coincident vertex (UV/weights/attributes kept).
+
+    Implemented with plain BMesh primitives on purpose: Blender's bmesh.utils.vert_separate
+    keeps fans joined through NON-manifold edges (3+ faces), which is exactly the situation
+    at the corners of fused AI-model lips.
+    """
+    groups = _manifold_fans(v)
+    if len(groups) < 2:
+        return 0
+    groups.sort(key=len, reverse=True)
+    made = 0
+    for grp in groups[1:]:
+        nv = bm.verts.new(v.co, v)
+        moved = False
+        for f in grp:
+            if not f.is_valid:
+                continue
+            verts = [nv if x == v else x for x in f.verts]
+            old_loops = list(f.loops)
+            try:
+                nf = bm.faces.new(verts, f)
+            except ValueError:
+                continue
+            for lo, ln in zip(old_loops, nf.loops):
+                ln.copy_from(lo)
+            nf.normal_update()
+            bm.faces.remove(f)
+            moved = True
+        if moved:
+            made += 1
+        elif nv.is_valid and not nv.link_edges:
+            bm.verts.remove(nv)
+    for e in list(v.link_edges):
+        if e.is_valid and not e.link_faces:
+            bm.edges.remove(e)
+    if v.is_valid and not v.link_edges:
+        bm.verts.remove(v)
+    return made
+
+
+def _separate_pinched_lip_verts(bm, mw, cx: float, mouth_z: float, mouth_half_w: float,
+                                head_h: float, forward_sign: float, lip_outer_y: float,
+                                head_d: float) -> int:
+    """3.2.1: rip vertices shared by the upper and lower lip after the cavity is cleared.
+
+    Realistic AI heads often close the mouth with lips that touch at single vertices (and
+    3-4 face edges at the corners) in front of a hollow cavity bag. Once the bag is removed
+    the lip rim forms pinched or broken chains instead of one closed mouth loop. Every
+    vertex in the lip zone whose faces form more than one manifold fan is ripped.
+    """
+    count = 0
+    for _ in range(3):
+        pinched = []
+        for v in bm.verts:
+            if not v.is_valid or not v.link_faces:
+                continue
+            p = mw @ v.co
+            if abs(p.x - cx) > 1.35 * mouth_half_w or abs(p.z - mouth_z) > 0.08 * head_h:
+                continue
+            if (p.y * forward_sign) < (lip_outer_y * forward_sign) - 0.30 * head_d:
+                continue
+            n_open = sum(1 for e in v.link_edges if e.is_boundary)
+            has_nm = any(len(e.link_faces) > 2 for e in v.link_edges)
+            if n_open > 2 or has_nm or (n_open and len(_manifold_fans(v)) > 1):
+                pinched.append(v)
+        if not pinched:
+            break
+        done = 0
+        for v in pinched:
+            if v.is_valid:
+                done += _rip_vertex_fans(bm, v)
+        count += done
+        bm.verts.index_update(); bm.edges.index_update(); bm.faces.index_update()
+        if not done:
+            break
+    bm.verts.index_update(); bm.edges.index_update(); bm.faces.index_update()
+    return count
 
 
 def _open_sealed_mouth_slit(
@@ -945,6 +1096,111 @@ def _part_upper_and_lower_lips(
     return upper_ring0, lower_ring0, corner_l, corner_r, bind_offsets
 
 
+def _remove_fold_curtain_faces(
+    bm: bmesh.types.BMesh,
+    mw,
+    cx: float,
+    mouth_z: float,
+    mouth_w: float,
+    lip_outer_y: float,
+    forward_sign: float,
+    head_h: float,
+    head_d: float,
+    mucosa_mat_index: int,
+    jaw_layer,
+    loop_verts=None,
+    jaw_pivot=None,
+    jaw_angle: float = 0.0,
+) -> int:
+    """3.2.6: drop leftover original skin faces that would be stretched across the open mouth.
+
+    Zipped/overlapping painted mouths keep an original fold behind the lip line: pocket walls
+    facing into the head, flat-colour inner-lip faces, and hinge triangles that connect the
+    stationary upper lip to the jaw-weighted lower lip. While jawOpen plays those hinge faces
+    stretch into a skin membrane in front of the new mucosa cavity. Removing them leaves the
+    outer lips and the extruded mucosa as the only surfaces of the open mouth.
+    """
+    nmat = world_normal_matrix(mw)
+    lip_fwd = lip_outer_y * forward_sign
+    half_w = 0.5 * mouth_w
+    doomed: List[bmesh.types.BMFace] = []
+
+    # 3.2.7: aperture curtain test at the previewed jawOpen pose. The rim loop (upper chain
+    # static, lower chain jaw-weighted) projected on the front plane encloses the visible
+    # opening. Any original skin face whose previewed centre lands inside that polygon hangs
+    # in front of the mucosa cavity and shows as a skin sliver / stretched fold inside the
+    # open mouth (painted folded corners, inner-lip pockets), so it must go.
+    cos_a = math.cos(jaw_angle)
+    sin_a = math.sin(jaw_angle)
+    poly: List[Tuple[float, float]] = []
+    if loop_verts and jaw_layer is not None and jaw_pivot is not None:
+        py, pz = float(jaw_pivot[1]), float(jaw_pivot[2])
+        for v in loop_verts:
+            if not v.is_valid:
+                poly = []
+                break
+            p = mw @ v.co
+            w = float(v[jaw_layer])
+            dy = p.y * forward_sign - py
+            dz = p.z - pz
+            tz = pz - sin_a * dy + cos_a * dz
+            poly.append((p.x, p.z + w * (tz - p.z)))
+        if len(poly) < 3:
+            poly = []
+
+    def _inside_poly(x: float, z: float) -> bool:
+        inside = False
+        n = len(poly)
+        j = n - 1
+        for i in range(n):
+            xi, zi = poly[i]
+            xj, zj = poly[j]
+            if (zi > z) != (zj > z) and x < (xj - xi) * (z - zi) / (zj - zi) + xi:
+                inside = not inside
+            j = i
+        return inside
+
+    for f in bm.faces:
+        if f.material_index == mucosa_mat_index or not f.is_valid:
+            continue
+        c = mw @ f.calc_center_median()
+        cf = c.y * forward_sign
+        dx = abs(c.x - cx)
+        if dx > 1.5 * half_w or abs(c.z - mouth_z) > 0.09 * head_h:
+            continue
+        if not (lip_fwd - 0.30 * head_d <= cf <= lip_fwd + 0.006):
+            continue
+        uvs = set()
+        for lp in f.loops:
+            uv = lp[bm.loops.layers.uv.active].uv if bm.loops.layers.uv.active else None
+            if uv is not None:
+                uvs.add((round(uv.x, 3), round(uv.y, 3)))
+        const_uv = len(uvs) == 1
+        wv = [float(v[jaw_layer]) for v in f.verts] if jaw_layer is not None else [0.0]
+        # 3.2.7: any fold face that bridges a near-zero vertex and a strongly jaw-weighted vertex
+        # shears across its (tiny) edges on jawOpen; the threshold is 0.55 because the widened
+        # commissure taper gives the corner-adjacent rim weights ~0.55-0.8 instead of 1.0.
+        straddle = min(wv) <= 0.12 and max(wv) >= 0.55
+        nf = (nmat @ f.normal).normalized().y * forward_sign
+        inner_back = nf < 0.0 and cf < lip_fwd - 0.0008 and dx <= 1.1 * half_w
+        in_aperture = False
+        if poly:
+            pz_sum = 0.0
+            for v, w in zip(f.verts, wv):
+                p = mw @ v.co
+                dy = p.y * forward_sign - py
+                dz = p.z - pz
+                tz = pz - sin_a * dy + cos_a * dz
+                pz_sum += p.z + w * (tz - p.z)
+            in_aperture = _inside_poly(c.x, pz_sum / len(wv))
+        if const_uv or straddle or inner_back or in_aperture:
+            doomed.append(f)
+    if not doomed:
+        return 0
+    _delete_faces_local(bm, doomed)
+    return len(doomed)
+
+
 def _extrude_clean_oral_cavity(
     bm: bmesh.types.BMesh,
     mw,
@@ -959,7 +1215,6 @@ def _extrude_clean_oral_cavity(
     forward_sign: float,
     head_h: float,
     mucosa_mat_index: int,
-    use_skin_lip_roll: bool = False,
     jaw_layer=None,
 ) -> int:
     """Extrude a clean, watertight, quad-ring oral cavity bag from the inner-lip boundary loop."""
@@ -998,7 +1253,6 @@ def _extrude_clean_oral_cavity(
     cur_edges = list(loop_edges)
     prev_verts = list(loop_verts)
     new_faces_all: List[bmesh.types.BMFace] = []
-    lip_roll_faces: Set[bmesh.types.BMFace] = set()
     # Track vertical side sign across extruded rings via correspondence
     cur_side = dict(vert_side)
     # Record initial lip front Y per vertex for smooth backward progression
@@ -1009,8 +1263,6 @@ def _extrude_clean_oral_cavity(
     for st_idx, (df, ws, roof_off, floor_off) in enumerate(stages):
         new_verts, new_edges, new_faces = _append_cavity_ring(bm, prev_verts)
         new_faces_all.extend(new_faces)
-        if st_idx == 0 and use_skin_lip_roll:
-            lip_roll_faces.update(new_faces)
 
         # Propagate metadata from previous ring vertex across each bridging edge
         nxt_side: Dict[bmesh.types.BMVert, float] = {}
@@ -1041,12 +1293,18 @@ def _extrude_clean_oral_cavity(
             anchor_z = bz * (1.0 - df) + mouth_z * df
             t_lat = min(1.0, abs(dx) / max(mouth_half_w, 1e-5))
             arch = math.sqrt(max(0.08, 1.0 - 0.72 * t_lat * t_lat))
+            # 3.2.7: roof/floor separation fades to zero at the commissures so the cavity closes
+            # into a smooth lens there instead of extruding a thin fin past the mouth corner.
+            corner_fade = 1.0
+            if t_lat > 0.70:
+                cf_t = max(0.0, min(1.0, (1.0 - t_lat) / 0.30))
+                corner_fade = cf_t * cf_t * (3.0 - 2.0 * cf_t)
             if s_val > 0.0:
-                tz = anchor_z + roof_off * arch
+                tz = anchor_z + roof_off * arch * corner_fade
             elif s_val < 0.0:
-                tz = max(z_chin + 0.0025, anchor_z + floor_off * arch)
+                tz = max(z_chin + 0.0025, anchor_z + floor_off * arch * corner_fade)
             else:
-                tz = max(z_chin + 0.0025, anchor_z - 0.008 * head_h * df)
+                tz = max(z_chin + 0.0025, anchor_z - 0.008 * head_h * df * corner_fade)
             nv.co = mw_inv @ Vector((tx, ty, tz))
             if jaw_layer is not None:
                 nv[jaw_layer] = float(src_v[jaw_layer]) * (0.72 if st_idx >= 3 else 1.0) if src_v is not None else 0.0
@@ -1149,18 +1407,15 @@ def _extrude_clean_oral_cavity(
         if not f.is_valid:
             continue
         f.smooth = True
-        is_lip_roll = f in lip_roll_faces
         if f not in oriented:
             fc = mw @ f.calc_center_median()
             to_inside = cav_center - fc
             wn = (nmat @ f.normal).normalized()
             if wn.dot(to_inside) < 0.0:
                 f.normal_flip()
-        if is_lip_roll:
-            # Keep the first inner lip-roll ring on the character's own outer lip skin material & UVs
-            # so sealed-cut lips have a smooth, fleshy, rounded vermilion inner bevel instead of a sharp paper edge!
-            f.material_index = 0
-            continue
+        # 3.2.6: every extruded ring, including the first lip-roll bevel, is mucosa with planar UVs.
+        # The bevel used to keep slot 0 with default (0,0) UVs and rendered as a flat skin-coloured
+        # (yellow) curtain inside the opened mouth.
         f.material_index = mucosa_mat_index
         # Clean planar UVs inside [0.05, 0.95] so mucosa gradient runs front->throat along V!
         for loop in f.loops:
@@ -1644,6 +1899,176 @@ def _valid_lip_loop(edges, ring, mw, mouth_w):
     return max(xs)-min(xs) >= 0.45*mouth_w
 
 
+def clean_inner_lip_uvs(main_mesh, forward_sign: float, rings: int = 2) -> int:
+    """3.2.2: recolour the inner lip surfaces that only become visible when the jaw opens.
+
+    AI textures often paint teeth (white) or a dark gap right behind the lip line. After the
+    lips are parted those inner faces show as white/black jagged flaps on an open mouth. Inner
+    facing faces within `rings` of the lip rim that sample teeth-white or near-black paint take
+    the reddest vermilion texel of the outer lip instead. UV-only: safe on baked meshes.
+    """
+    me = main_mesh.data
+    side = me.attributes.get("afp_lip_side")
+    uvl = me.uv_layers.active
+    if side is None or side.domain != "POINT" or uvl is None:
+        return 0
+    tex = _load_main_albedo_pixels(main_mesh)
+    if tex is None:
+        return 0
+    px, w_im, h_im = tex
+    rim = {i for i, d in enumerate(side.data) if int(d.value) != 0}
+    if len(rim) < 6:
+        return 0
+    skip_mats = {i for i, m in enumerate(me.materials) if m is not None and m.name.startswith("AI_")}
+    v2p: Dict[int, List[int]] = {}
+    polys = list(me.polygons)
+    for p in polys:
+        for vi in p.vertices:
+            v2p.setdefault(vi, []).append(p.index)
+    region_v = set(rim)
+    region_p: Set[int] = set()
+    for _ in range(max(1, rings)):
+        new_p = {pi for vi in region_v for pi in v2p.get(vi, ())}
+        region_p |= new_p
+        region_v = {vi for pi in new_p for vi in polys[pi].vertices}
+    nmat = world_normal_matrix(main_mesh.matrix_world)
+
+    def texel(uv):
+        ix = min(w_im - 1, max(0, int((uv[0] % 1.0) * w_im)))
+        iy = min(h_im - 1, max(0, int((uv[1] % 1.0) * h_im)))
+        return float(px[iy, ix, 0]), float(px[iy, ix, 1]), float(px[iy, ix, 2])
+
+    outer, inner = [], []
+    for pi in region_p:
+        p = polys[pi]
+        if p.material_index in skip_mats:
+            continue
+        nf = (nmat @ p.normal).normalized().y * forward_sign
+        (outer if nf > 0.30 else inner if nf < 0.15 else []).append(p)
+    best = None
+    for p in outer:
+        for li in range(p.loop_start, p.loop_start + p.loop_total):
+            uv = uvl.data[li].uv
+            r, g, b = texel(uv)
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            if 0.25 < lum < 0.85 and (best is None or (r - g) > best[0]):
+                best = ((r - g), (float(uv[0]), float(uv[1])))
+    if best is None or best[0] < 0.08:
+        return 0
+    lip_uv = best[1]
+
+    import numpy as np
+    r_ = px[..., 0].astype(np.float32)
+    g_ = px[..., 1].astype(np.float32)
+    b_ = px[..., 2].astype(np.float32)
+    lum_ = 0.299 * r_ + 0.587 * g_ + 0.114 * b_
+    chr_ = np.maximum(np.maximum(r_, g_), b_) - np.minimum(np.minimum(r_, g_), b_)
+    bad_mask = ((lum_ > 0.55) & (chr_ < 0.16)) | (lum_ < 0.12)
+
+    def uv_xy(uv):
+        ix = min(w_im - 1, max(0, int((uv[0] % 1.0) * w_im)))
+        iy = min(h_im - 1, max(0, int((uv[1] % 1.0) * h_im)))
+        return ix, iy
+
+    def is_bad_uv(uv):
+        ix, iy = uv_xy(uv)
+        return bool(bad_mask[iy, ix])
+
+    def nearest_good_uv(uv0, max_px: int = 48):
+        ix0, iy0 = uv_xy(uv0)
+        if not bad_mask[iy0, ix0]:
+            return (float(uv0[0]), float(uv0[1]))
+        for rr in range(1, max_px + 1, 2):
+            xs_lr = np.arange(-rr, rr + 1)
+            ys_tb = np.arange(-rr + 1, rr)
+            x_all = np.concatenate([xs_lr, xs_lr, np.full(len(ys_tb), -rr),
+                                    np.full(len(ys_tb), rr)])
+            y_all = np.concatenate([np.full(len(xs_lr), -rr),
+                                    np.full(len(xs_lr), rr), ys_tb, ys_tb])
+            xw = (ix0 + x_all) % w_im
+            yw = (iy0 + y_all) % h_im
+            ok = ~bad_mask[yw, xw]
+            if ok.any():
+                idx = np.nonzero(ok)[0]
+                d2 = x_all * x_all + y_all * y_all
+                k = idx[np.argmin(d2[idx])]
+                xx = int(xw[k]); yy = int(yw[k])
+                return ((xx + 0.5) / float(w_im), (yy + 0.5) / float(h_im))
+        return None
+
+    # 3.2.7f: keep the painted vermilion gradient on the inner lip. Corners sampling
+    # teeth-white or near-black gap paint collapse onto the same face's clean lip corners
+    # (staying inside its own local texture region); fully painted inner faces slide to the
+    # nearest non-white/non-black texel around their own UV instead of one global lip texel.
+    fixed = 0
+    for p in inner:
+        lis = list(range(p.loop_start, p.loop_start + p.loop_total))
+        bad = [li for li in lis if is_bad_uv(uvl.data[li].uv)]
+        if not bad:
+            continue
+        good = [li for li in lis if li not in set(bad)]
+        if good:
+            gu = sum((uvl.data[li].uv for li in good), Vector((0.0, 0.0))) / len(good)
+            for li in bad:
+                uvl.data[li].uv = (float(gu.x), float(gu.y))
+                fixed += 1
+            continue
+        uv0 = sum((uvl.data[li].uv for li in bad), Vector((0.0, 0.0))) / len(bad)
+        nu = nearest_good_uv((float(uv0.x), float(uv0.y))) or lip_uv
+        for li in lis:
+            uvl.data[li].uv = nu
+            fixed += 1
+    if fixed:
+        me.update()
+    return fixed
+
+
+def _smooth_lip_loop(
+    bm: bmesh.types.BMesh,
+    mw,
+    loop_verts: List[bmesh.types.BMVert],
+    max_disp: float,
+    iters: int = 3,
+    lam: float = 0.5,
+    mu: float = -0.53,
+) -> int:
+    """3.2.7b: Taubin-smooth the lip rim loop before building the oral cavity.
+
+    Rim loops recovered from painted/sealed mouths or old cavities often fold back on themselves in
+    small zig-zags at the commissures (pleated lip seam). Those folds are invisible while the lips
+    are closed, but jawOpen rotates the lower chain away from the pinned upper chain and turns every
+    fold into a jagged mucosa spike / skin flap at the mouth corners. Taubin (shrink-free) smoothing
+    with capped displacement rounds the rim while keeping the closed-lip silhouette intact.
+    """
+    n = len(loop_verts)
+    if n < 8:
+        return 0
+    mw_inv = mw.inverted()
+    pts = [mw @ v.co for v in loop_verts]
+    orig = [p.copy() for p in pts]
+
+    def _lap(X):
+        return [0.5 * (X[(i - 1) % n] + X[(i + 1) % n]) - X[i] for i in range(n)]
+
+    for _ in range(iters):
+        d1 = _lap(pts)
+        pts = [p + lam * d for p, d in zip(pts, d1)]
+        d2 = _lap(pts)
+        pts = [p + mu * d for p, d in zip(pts, d2)]
+    moved = 0
+    for v, p, o in zip(loop_verts, pts, orig):
+        delta = p - o
+        ln = delta.length
+        if ln > max_disp and ln > 1e-12:
+            delta *= max_disp / ln
+        if delta.length > 1e-6:
+            v.co = mw_inv @ (o + delta)
+            moved += 1
+    if moved:
+        bm.normal_update()
+    return moved
+
+
 def repair_mouth_and_generate_oral_assets(
     main_mesh: bpy.types.Object,
     analysis: Dict[str, Any],
@@ -1788,6 +2213,8 @@ def repair_mouth_and_generate_oral_assets(
             if minfo["has_oral_cavity"]:
                 stats["removed_cavity_faces"] = _flood_clear_existing_cavity(
                     bm, mw, cx, mouth_z, z_chin, chin_tip_y, mouth_half_w, lip_outer_y, forward_sign, head_h, head_d)
+                stats["pinched_lip_verts_split"] = _separate_pinched_lip_verts(
+                    bm, mw, cx, mouth_z, mouth_half_w, head_h, forward_sign, lip_outer_y, head_d)
             else:
                 stats["removed_cavity_faces"] = cut_slit()
             used_sealed_split = not minfo["has_oral_cavity"]
@@ -1798,12 +2225,22 @@ def repair_mouth_and_generate_oral_assets(
             loop_edges, ordered_loop = find_loop()
             if not _valid_lip_loop(loop_edges, ordered_loop, mw, mouth_w) and minfo["has_oral_cavity"]:
                 stats["removed_cavity_faces"] += cut_slit()
+                stats["pinched_lip_verts_split"] = stats.get("pinched_lip_verts_split", 0) + _separate_pinched_lip_verts(
+                    bm, mw, cx, mouth_z, mouth_half_w, head_h, forward_sign, lip_outer_y, head_d)
                 loop_edges, ordered_loop = find_loop()
                 used_sealed_split = True
         stage = "验证上下唇边界"
         if not _valid_lip_loop(loop_edges, ordered_loop, mw, mouth_w):
-            raise ValueError("未找到可靠的闭合唇缘；已停止口腔生成和Faceit绑定，未提交嘴部切割。")
+            near_open = sum(1 for e in bm.edges if e.is_boundary and
+                            abs((mw @ e.verts[0].co).z - mouth_z) < 0.08 * head_h and
+                            abs((mw @ e.verts[0].co).x - cx) < 1.35 * mouth_half_w)
+            raise ValueError(
+                "未找到可靠的闭合唇缘；已停止口腔生成和Faceit绑定，未提交嘴部切割。"
+                "（诊断：内腔清理%d面，拆分唇缘夹点%d，嘴部开放边%d，候选唇缘%d点/%d边）" % (
+                    int(stats.get("removed_cavity_faces", 0)), int(stats.get("pinched_lip_verts_split", 0)),
+                    near_open, len(ordered_loop or []), len(loop_edges or [])))
         stats["lip_loop_verts"] = len(ordered_loop)
+        stats["lip_loop_smoothed"] = _smooth_lip_loop(bm, mw, ordered_loop, 0.018 * head_h)
 
         # 3.1.1: the old tongue-island filter skips 3–9 vertex fragments.
         # Once the real rim has been recovered, clear detached sheets that
@@ -1862,12 +2299,19 @@ def repair_mouth_and_generate_oral_assets(
                 forward_sign,
                 head_h,
                 mucosa_slot_idx,
-                use_skin_lip_roll=used_sealed_split, jaw_layer=jaw_layer,
+                jaw_layer=jaw_layer,
             )
             if not stats["extruded_cavity_faces"]:
                 raise ValueError("口腔内壁生成失败，未提交切割。")
             for v in bm.verts:
                 if v not in upper_r0 and v not in lower_r0 and v not in (corner_l,corner_r):v[side_layer] = 0
+            stage = "移除拉过开口的唇内折叠面"
+            stats["fold_curtain_faces_removed"] = _remove_fold_curtain_faces(
+                bm, mw, cx, mouth_z, mouth_w, lip_outer_y, forward_sign,
+                head_h, head_d, mucosa_slot_idx, jaw_layer,
+                loop_verts=ordered_loop, jaw_pivot=pivot, jaw_angle=angle)
+            retained_oral_seams = {v for v in retained_oral_seams if v.is_valid}
+            bind_offsets = {v: vec for v, vec in bind_offsets.items() if v.is_valid}
             # Propagate 65% of ring0's bind offset onto the first extruded inner lip-roll/mucosa ring so
             # the inner lip tuck opens cleanly alongside the lips during Smart Bind!
             if bind_offsets:
@@ -1952,10 +2396,19 @@ def repair_mouth_and_generate_oral_assets(
             main_mesh.data.attributes.remove(attr);attr=None
         if attr is None:attr=main_mesh.data.attributes.new(name=name,type=kind,domain="POINT")
         attr.data.foreach_set("value",values)
+    try:
+        stats["inner_lip_uv_fixed"] = clean_inner_lip_uvs(main_mesh, forward_sign)
+    except Exception as exc:
+        stats["inner_lip_uv_fixed"] = 0
+        print("[面灵] inner lip UV cleanup skipped:", exc)
     main_mesh["afp_jaw_pivot"] = [float(x) for x in pivot]
     main_mesh["afp_jaw_matrix"] = [float(x) for row in mw for x in row]
     main_mesh["afp_jaw_angle"] = float(angle)
     main_mesh["afp_mouth_repaired"] = True
+    # Fused realistic lips (pinch vertices ripped) or painted lip lines: the measured jaw
+    # rotation is preferred over bone-heat weights for jawOpen (checked again after bake).
+    main_mesh["afp_prefer_measured_jaw"] = bool(stats.get("pinched_lip_verts_split", 0) or
+        (analysis.get("painted_features") or {}).get("mouth_used"))
     main_mesh["afp_oral_island_cleanup"] = json.dumps(
         stats["oral_island_cleanup"], ensure_ascii=False)
     if oral_reference is not None:
@@ -2061,8 +2514,9 @@ def repair_mouth_and_generate_oral_assets(
     if mouth_z > z_chin:
         tooth_h = min(tooth_h, max(0.0028, (mouth_z - z_chin) * 0.28))
 
-    # Upper teeth bite edge sits neatly behind the upper lip for clean closed neutral & natural show when smiling/opening
-    upper_bite_z = mouth_z + 0.04 * tooth_h
+    # 3.2.7: upper incisors hang slightly below the lip seam (mouth_z) so they show as a natural
+    # band under the upper lip instead of hiding completely behind it when the jaw opens.
+    upper_bite_z = mouth_z - 0.24 * tooth_h
     upper_teeth_obj = _create_dental_arch_object(
         name="AI_Upper_Teeth",
         is_upper=True,
@@ -2084,7 +2538,9 @@ def repair_mouth_and_generate_oral_assets(
 
     # Lower teeth sit slightly behind (natural overbite) & narrower (0.91x) than upper teeth
     lower_front_y = min(lower_safe_fwd, upper_front_fwd - 0.14 * tooth_h) * forward_sign
-    lower_bite_z = mouth_z - 0.22 * tooth_h
+    # 3.2.7: keep ~0.6mm clearance under the upper incisors so the lower incisors peek above the
+    # lower lip rim once the jaw rotates open.
+    lower_bite_z = mouth_z - 0.30 * tooth_h
     lower_teeth_obj = _create_dental_arch_object(
         name="AI_Lower_Teeth",
         is_upper=False,
@@ -2110,9 +2566,11 @@ def repair_mouth_and_generate_oral_assets(
     lower_arch_hw = upper_arch_hw * 0.91
     tongue_tip_y = lower_front_y - forward_sign * max(0.85 * tooth_h, 0.0040)
     tongue_root_y = lip_outer_y - forward_sign * (cavity_depth * (0.20 + 0.70 * tongue_l_scale))
-    tongue_z = lower_bite_z - 0.05 * tooth_h
+    # 3.2.7: keep the tongue crown below the bite line so it never plugs the opening or hides the
+    # upper teeth on jawOpen (it used to crest 0.28*tooth_h above mouth_z).
+    tongue_thick = tooth_h * 0.62
+    tongue_z = lower_bite_z - 0.85 * tongue_thick
     tongue_hw = min(lower_arch_hw * 0.72, upper_arch_hw * 0.78 * max(0.76, tongue_w_scale))
-    tongue_thick = tooth_h * 0.74
     # Do not impose the new contour on a collapsed/reversed oral space.
     if (tongue_tip_y-tongue_root_y)*forward_sign <= 2.0*tongue_thick:
         features["tongue_contour"]="baseline"

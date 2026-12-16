@@ -125,15 +125,23 @@ def auto_weld_split_vertices_if_needed(
     n_boundary = sum(1 for e in bm.edges if e.is_boundary)
     boundary_ratio = n_boundary / float(n_edges_before)
 
-    # Trigger auto-weld when mesh is heavily unwelded (e.g. GLB split tris/quads)
-    if boundary_ratio > 0.35:
-        # Compute weld tolerance proportional to character height (0.015% of height, clamped)
-        mw = mesh_obj.matrix_world
-        zs = [(mw @ v.co).z for v in bm.verts]
-        char_h = max(max(zs) - min(zs), 1e-3)
-        # Scale tolerance in mesh local space
-        scale_est = max(mw.to_scale().length / math.sqrt(3.0), 1e-4)
-        local_dist = max(1e-5, min(0.0005, (char_h * 0.00015) / scale_est))
+    # Compute weld tolerance proportional to character height (0.015% of height, clamped)
+    mw = mesh_obj.matrix_world
+    zs = [(mw @ v.co).z for v in bm.verts]
+    char_h = max(max(zs) - min(zs), 1e-3)
+    scale_est = max(mw.to_scale().length / math.sqrt(3.0), 1e-4)
+    local_dist = max(1e-5, min(0.0005, (char_h * 0.00015) / scale_est))
+
+    # 3.2.0: glTF importers split every UV seam into separate vertices. Realistic AI models
+    # (Meshy/Rodin/Hunyuan) have many small UV islands, so only ~30% of edges are open and the
+    # old 35% trigger missed them, leaving the face as >1000 UV-island "components" (fake eye
+    # islands, fake tongue fragments). Measure coincident vertices directly instead.
+    from .face_projection import coincident_vertex_ratio
+    coords_local = np.array([tuple(v.co) for v in bm.verts], dtype=np.float64)
+    coincident_ratio = coincident_vertex_ratio(coords_local, local_dist)
+
+    # Trigger auto-weld when mesh is heavily unwelded (e.g. GLB split tris/quads or UV-seam splits)
+    if boundary_ratio > 0.35 or (coincident_ratio > 0.02 and boundary_ratio > 0.02):
         bmesh.ops.remove_doubles(bm, verts=bm.verts, dist=local_dist)
         bm.normal_update()
         n_verts_after = len(bm.verts)
@@ -146,6 +154,7 @@ def auto_weld_split_vertices_if_needed(
                 "verts_before": n_verts_before,
                 "verts_after": n_verts_after,
                 "boundary_ratio_before": round(boundary_ratio, 3),
+                "coincident_ratio_before": round(coincident_ratio, 3),
             }
 
     bm.free()
@@ -473,16 +482,20 @@ def _sample_eye_iris_rgb(
     world_coords: List[Vector],
     eye_islands: Dict[str, Dict[str, Any]],
     forward_sign: float,
-) -> Tuple[Optional[List[float]], Optional[str], Optional[float]]:
-    """Sample authentic iris sRGB color & approximate pupil fraction from original eyeball island texture."""
+    stylized: bool = False,
+) -> Tuple[Optional[List[float]], Optional[str], Optional[float],
+           Optional[List[float]], Optional[float]]:
+    """Sample authentic iris colour, pupil fraction and iris/sclera paint of island eyes.
+
+    Returns (iris_srgb, iris_hex, pupil_ratio, sclera_srgb, iris_diameter_ratio)."""
     if not eye_islands:
-        return None, None, None
+        return None, None, None, None, None
 
     mat = mesh_obj.active_material
     if mat is None and mesh_obj.data.materials:
         mat = mesh_obj.data.materials[0]
     if mat is None or not mat.node_tree:
-        return None, None, None
+        return None, None, None, None, None
 
     img = None
     for node in mat.node_tree.nodes:
@@ -500,7 +513,7 @@ def _sample_eye_iris_rgb(
                     break
     uv_layer = bm.loops.layers.uv.active
     if img is None or uv_layer is None or img.size[0] <= 0 or img.size[1] <= 0:
-        return None, None, None
+        return None, None, None, None, None
 
     # Collect UV loops on the front hemisphere of detected eye islands
     eye_vids: Set[int] = set()
@@ -510,16 +523,16 @@ def _sample_eye_iris_rgb(
             if (world_coords[vi].y - ctr.y) * forward_sign > -0.10 * isl["radius"]:
                 eye_vids.add(vi)
     if len(eye_vids) < 10:
-        return None, None, None
+        return None, None, None, None, None
 
+    isl_faces = [f for f in bm.faces if all(v.index in eye_vids for v in f.verts)]
     uv_samples: List[Tuple[float, float]] = []
-    for f in bm.faces:
-        if all(v.index in eye_vids for v in f.verts):
-            for loop in f.loops:
-                uv = loop[uv_layer].uv
-                uv_samples.append((float(uv.x) % 1.0, float(uv.y) % 1.0))
+    for f in isl_faces:
+        for loop in f.loops:
+            uv = loop[uv_layer].uv
+            uv_samples.append((float(uv.x) % 1.0, float(uv.y) % 1.0))
     if len(uv_samples) < 12:
-        return None, None, None
+        return None, None, None, None, None
 
     try:
         w, h = img.size[0], img.size[1]
@@ -537,7 +550,7 @@ def _sample_eye_iris_rgb(
         iris_mask = (lum >= 0.08) & ~((lum > 0.78) & (sat < 0.12))
         iris_cols = cols[iris_mask]
         if len(iris_cols) < 6:
-            return None, None, None
+            return None, None, None, None, None
         # Prefer colorful/mid-tone iris pixels over near-white border fade
         rich_mask = (iris_cols.max(axis=1) - iris_cols.min(axis=1)) > 0.06
         if rich_mask.sum() >= 6:
@@ -554,9 +567,55 @@ def _sample_eye_iris_rgb(
         if n_pupil >= 3 and (n_pupil + n_iris) >= 10:
             area_frac = n_pupil / float(n_pupil + n_iris)
             pupil_hint = round(max(0.28, min(0.56, math.sqrt(max(0.08, area_frac)))), 3)
-        return srgb, hex_col, pupil_hint
+
+        sclera_srgb = None
+        iris_hint = None
+        if stylized and len(isl_faces) >= 8:
+            # Rasterize ONLY the eyeball islands from the front and measure the paint
+            # exactly as it appears on the original model: pupil share of the iris disc,
+            # how much of the visible eyeball the iris covers, and the outer ring colour
+            # (mascot "sclera" is pale iris paint, not white).
+            from . import face_projection as fp
+            coords_np = np.array([[c.x, c.y, c.z] for c in world_coords], dtype=np.float64)
+            tris = np.array([[v.index for v in f.verts] for f in isl_faces], dtype=np.int64)
+            tuvs = np.array([[[loop[uv_layer].uv.x % 1.0, loop[uv_layer].uv.y % 1.0]
+                              for loop in f.loops] for f in isl_faces], dtype=np.float64)
+            sel = np.unique(tris)
+            pts = coords_np[sel]
+            x0_f, x1_f = float(pts[:, 0].min()), float(pts[:, 0].max())
+            z0_f, z1_f = float(pts[:, 2].min()), float(pts[:, 2].max())
+            if x1_f > x0_f and z1_f > z0_f:
+                ras = fp.rasterize_front(
+                    coords_np, tris, tuvs, px[..., :3], forward_sign,
+                    (x0_f, x1_f, z0_f, z1_f),
+                    pixel_size=max((x1_f - x0_f) / 170.0, 1e-5), max_pixels=240)
+                fim = fp.FrontImage(ras)
+                rgbf = fim.rgb
+                fin = np.isfinite(rgbf).all(-1) if rgbf is not None else None
+                if fin is not None and int(fin.sum()) >= 60:
+                    cc = rgbf[fin].astype(np.float64)
+                    ll = fp.luminance(cc)
+                    ss = cc.max(1) - cc.min(1)
+                    n_vis = len(cc)
+                    pup = ll < 0.15
+                    pale = (~pup) & (ss <= 0.10) & (ll > 0.42)
+                    disc = ~pale
+                    if int(pup.sum()) >= max(8, int(0.02 * n_vis)) and int(disc.sum()) > 0:
+                        frac = float(pup.sum()) / float(disc.sum())
+                        pupil_hint = round(max(0.24, min(0.60, math.sqrt(frac) * 1.06)), 3)
+                        iris_hint = round(max(0.30, min(0.72,
+                                              math.sqrt(float(disc.sum()) / float(n_vis)))), 3)
+                        if int(pale.sum()) >= max(8, int(0.03 * n_vis)):
+                            sclera_srgb = np.median(cc[pale], axis=0)
+                        else:
+                            base = np.median(cc[pup | (ss > 0.06)], axis=0)
+                            sclera_srgb = np.clip(base * 1.12 + 0.02, 0.0, 1.0)
+        sclera_out = None
+        if sclera_srgb is not None:
+            sclera_out = [round(float(np.clip(c, 0.0, 1.0)), 4) for c in sclera_srgb]
+        return srgb, hex_col, pupil_hint, sclera_out, iris_hint
     except Exception:
-        return None, None, None
+        return None, None, None, None, None
 
 
 def _detect_symmetric_eye_islands(
@@ -598,6 +657,17 @@ def _detect_symmetric_eye_islands(
             continue
         rad = 0.25 * (x_sp + z_sp)
         if not (0.03 * head_w <= rad <= 0.34 * head_w):
+            continue
+        # 3.2.0: reject flat hair strands, lash cards and leftover UV patches. A genuine
+        # eyeball island is a dome/sphere: it has real depth and fits a sphere closely.
+        if y_sp < 0.18 * rad:
+            continue
+        try:
+            s_ctr, s_rad = _fit_sphere_lsq(cs)
+            resid = math.sqrt(sum(((c - s_ctr).length - s_rad) ** 2 for c in cs) / len(cs))
+        except Exception:
+            continue
+        if not (0.45 * rad <= s_rad <= 2.6 * rad) or resid > 0.16 * s_rad:
             continue
         # Check front pole & back boundary loop
         front_pt = max(cs, key=lambda p: p.y * forward_sign)
@@ -885,6 +955,232 @@ def _detect_painted_mouth_seam(
     }
 
 
+def _detect_painted_features(
+    mesh_obj: bpy.types.Object,
+    bm: bmesh.types.BMesh,
+    world_coords: List[Vector],
+    main_head_comp: Set[int],
+    center_x: float,
+    z_head_lo: float,
+    z_top: float,
+    head_w: float,
+    forward_sign: float,
+) -> Dict[str, Any]:
+    """3.2.0: rasterize the skin shell from the front with its albedo and find painted eyes.
+
+    Returns {} when the model has no usable albedo/UVs. The FrontImage is kept in the
+    returned dict (key "image") for the later mouth and depth queries; it is not stored
+    in the JSON report.
+    """
+    from . import face_projection as fp
+    tex_pack = _load_main_albedo_pixels(mesh_obj)
+    uv_layer = bm.loops.layers.uv.active
+    if tex_pack is None or uv_layer is None or not main_head_comp:
+        return {}
+    arr, tw, th = tex_pack
+    tris: List[Tuple[int, int, int]] = []
+    tuvs: List[List[Tuple[float, float]]] = []
+    for f in bm.faces:
+        vs = f.verts
+        if world_coords[vs[0].index].z < z_head_lo - 0.02 * (z_top - z_head_lo):
+            continue
+        if not all(v.index in main_head_comp for v in vs):
+            continue
+        loops = f.loops
+        for k in range(1, len(vs) - 1):
+            tris.append((vs[0].index, vs[k].index, vs[k + 1].index))
+            tuvs.append([tuple(loops[0][uv_layer].uv), tuple(loops[k][uv_layer].uv), tuple(loops[k + 1][uv_layer].uv)])
+    if len(tris) < 50:
+        return {}
+    coords = np.array([tuple(c) for c in world_coords], dtype=np.float64)
+    H = max(z_top - z_head_lo, 1e-4)
+    win = (center_x - 0.75 * head_w, center_x + 0.75 * head_w, z_head_lo, z_top)
+    eye_search = (center_x - 0.5 * head_w, center_x + 0.5 * head_w,
+                  z_head_lo + 0.28 * H, z_top - 0.10 * H)
+    skin_region = (center_x - 0.25 * head_w, center_x + 0.25 * head_w,
+                   z_head_lo + 0.22 * H, z_head_lo + 0.58 * H)
+
+    def _layer(exclude=None):
+        ras = fp.rasterize_front(coords, np.array(tris), np.array(tuvs), arr, forward_sign, win,
+                                 pixel_size=max(head_w / 420.0, 1e-5), max_pixels=720,
+                                 exclude_tris=exclude)
+        img = fp.FrontImage(ras)
+        skin = fp.estimate_skin_rgb(img, skin_region)
+        eyes = fp.detect_painted_eyes(img, skin, center_x, eye_search) if skin is not None else {}
+        return {"image": img, "skin": skin, "eyes": eyes}
+
+    # Layer 1 is the nearest surface. Accessories (caps, helmets) and bangs occlude the
+    # face in a straight-ahead projection, and closed shells hide it behind several
+    # surfaces (outer + inner wall). Peel the winning triangles layer by layer; pick the
+    # layer that shows painted eyes, else the brightest face-like skin layer.
+    layers: List[Dict[str, Any]] = []
+    exclude: Set[int] = set()
+    base_valid = None
+    base_lum = 0.5
+    chosen = None
+    chosen_no = 0
+    best_conf = 0.0
+    for idx in range(1, 7):
+        lay = _layer(exclude=exclude if exclude else None)
+        img = lay["image"]
+        if lay["skin"] is None:
+            lum_lay = 0.0
+        else:
+            try:
+                lum_lay = float(fp.luminance(np.asarray(lay["skin"])[None])[0])
+            except Exception:
+                lum_lay = 0.0
+        valid = img.tri >= 0
+        if idx == 1:
+            base_valid = valid
+            base_lum = lum_lay
+        cov = (float((valid & base_valid).sum()) / max(1, int(base_valid.sum()))
+               if base_valid is not None else 1.0)
+        lay["_lum"] = lum_lay
+        lay["_cov"] = cov
+        layers.append(lay)
+        conf = float((lay["eyes"] or {}).get("confidence", 0.0))
+        # A hair/underside layer can produce spurious eye-like blobs; require the layer
+        # to be plausibly face-lit relative to the first pass.
+        if conf > best_conf + 1e-9 and lum_lay >= 0.45 * max(base_lum, 1e-6):
+            best_conf = conf
+            chosen = lay
+            chosen_no = idx
+        if conf >= 0.45:
+            break
+        hit = img.tri[img.tri >= 0]
+        won = np.unique(img.tri_map[hit]).tolist() if img.tri_map is not None else np.unique(hit).tolist()
+        if not won:
+            break
+        exclude = exclude | set(won)
+    if not layers:
+        return {}
+    if chosen is None:
+        chosen = layers[0]
+        chosen_no = 1
+        for idx, lay in enumerate(layers[1:], start=2):
+            if lay["_cov"] > 0.25 and lay["_lum"] > max(1.18 * base_lum, 1e-6) and lay["_lum"] > chosen["_lum"]:
+                chosen = lay
+                chosen_no = idx
+    chosen["layer"] = chosen_no
+    return chosen
+
+
+def _painted_eye_entry(painted: Dict[str, Any], side: str, center_x: float, head_w: float,
+                       forward_sign: float) -> Optional[Dict[str, Any]]:
+    """Build an eyes_info entry for a sealed eye painted on the skin (realistic AI models)."""
+    from . import face_projection as fp
+    ap = (painted.get("eyes") or {}).get(side)
+    img = painted.get("image")
+    if not ap or img is None:
+        return None
+    width = float(ap["width"])
+    if width <= 0:
+        return None
+    lat = 1.0 if side == "L" else -1.0
+    iris = ap.get("iris") or {}
+    # Anatomical globe: palpebral fissure ~2.4x the globe radius (24 mm globe / 30 mm fissure).
+    # 3.2.4: the globe must FILL the painted fissure (real eyelids wrap the globe so sclera
+    # reaches both canthi). Globe diameter ~0.96 x fissure width; the eye repair then wraps
+    # the flat AI eyelids back onto the globe instead of exposing the corners.
+    height = float(ap.get("height", 0.0))
+    ap_cx = 0.5 * (float(ap["x_min"]) + float(ap["x_max"]))
+    ap_cz = 0.5 * (float(ap["z_min"]) + float(ap["z_max"]))
+    cz = float(iris.get("center_z", ap_cz)) if iris else ap_cz
+    cz = 0.6 * cz + 0.4 * ap_cz
+    cx = ap_cx
+    tall = height >= 0.85 * width
+    if tall:
+        # Round mascot eyes are painted on a strongly curved skull; a globe that reaches
+        # the canthi pokes through the temples and the lid wrap tears. Keep the whole
+        # globe silhouette inside the painted contour so it can never pierce the skin.
+        min_lat = min(math.hypot(float(x) - cx, float(z) - cz) for x, z in ap["contour"])
+        r = 0.96 * min_lat
+    else:
+        r = max(0.48 * width, 0.60 * height)
+    r = max(0.040 * head_w, min(0.16 * head_w, r))
+    contour3 = []
+    for x, z in ap["contour"]:
+        d = img.depth_at(x, z, 1)
+        if d is None:
+            continue
+        contour3.append([x, d * forward_sign, z])
+    if len(contour3) < 8:
+        return None
+    poly = [(p[0], p[2]) for p in contour3]
+    r0, r1 = img.clip_rows(float(ap["z_min"]), float(ap["z_max"]))
+    c0, c1 = img.clip_cols(float(ap["x_min"]), float(ap["x_max"]))
+    gx, gz = np.meshgrid(img.x(np.arange(c0, c1)), img.z(np.arange(r0, r1)))
+    inside = fp.point_in_polygon(gx, gz, poly)
+    dsub = img.depth[r0:r1, c0:c1]
+    dvals = dsub[inside & np.isfinite(dsub)]
+    interior_front = float(np.percentile(dvals, 90)) if dvals.size else None
+    rim_front = float(np.median([p[1] * forward_sign for p in contour3]))
+    # Cornea apex at the painted eye surface (never more than ~0.35 r in front of the lid
+    # margins): the lids are wrapped onto this globe afterwards.
+    apex = interior_front if interior_front is not None else rim_front + 0.25 * r
+    # A painted eye is a dome on the skin. Realistic slit eyes keep the cornea just behind
+    # the margin plane (the lids wrap onto the globe); tall mascot eyes use a globe-matched
+    # circular opening and may fill the original painted dome exactly.
+    if not tall:
+        apex = min(apex, rim_front + 0.35 * r)
+    c_fwd = apex - 0.98 * r
+    ctr = np.array([cx, c_fwd * forward_sign, cz])
+    fit = {"apex_fwd": apex, "rim_front": rim_front}
+    fwds = [p[1] * forward_sign for p in contour3]
+    iris_d = float(iris.get("diameter", 0.0)) if iris else 0.0
+    iris_top = 0.73 if tall else 0.62
+    iris_ratio = max(0.30, min(iris_top, 0.5 * iris_d / r)) if iris_d > 0 else 0.48
+    # Tall mascot openings: a sphere cannot fill the painted oval (it would reach the
+    # temples), and cutting the whole oval leaves a wide exposed socket collar. Cut a
+    # circular opening matched to the globe instead; the remaining paint reads as the
+    # painted eyelid/eye rim of the original design.
+    cut_contour = None
+    if tall:
+        pts = []
+        for k in range(28):
+            ang = 2.0 * math.pi * k / 28.0
+            x = cx + 1.02 * r * math.cos(ang)
+            z = cz + 1.02 * r * math.sin(ang)
+            d = img.depth_at(x, z, 1)
+            if d is None:
+                continue
+            pts.append([round(x, 5), round(d * forward_sign, 5), round(z, 5)])
+        if len(pts) >= 12:
+            cut_contour = pts
+    return {
+        "mode": "painted_sealed",
+        "welded_to_main": True,
+        "has_open_eyelid_loop": False,
+        "has_recessed_eyelid_socket": False,
+        "center": _v3(Vector((float(ctr[0]), float(ctr[1]), float(ctr[2])))),
+        "back_rim_center": _v3(Vector((float(ctr[0]), float(ctr[1]), float(ctr[2])))),
+        "radius": round(float(r), 5),
+        "suggested_iris_ratio": round(float(iris_ratio), 4),
+        "back_loop_count": 0,
+        "eyelid_aperture": {
+            "x_min": round(float(ap["x_min"]), 5),
+            "x_max": round(float(ap["x_max"]), 5),
+            "z_min": round(float(ap["z_min"]), 5),
+            "z_max": round(float(ap["z_max"]), 5),
+            "y_front": round(max(fwds) * forward_sign, 5),
+        },
+        "painted_aperture": {
+            "contour": [[round(p[0], 5), round(p[1], 5), round(p[2], 5)] for p in contour3],
+            "medial_canthus": [round(v, 5) for v in ap["medial_canthus"]],
+            "lateral_canthus": [round(v, 5) for v in ap["lateral_canthus"]],
+            "width": round(width, 5),
+            "height": round(float(ap["height"]), 5),
+            "interior_front": round(interior_front * forward_sign, 5) if interior_front is not None else None,
+            "iris": iris or None,
+            "sclera_rgb": ap.get("sclera_rgb"),
+            "tall": bool(tall),
+            "cut_contour": cut_contour,
+            "fit": {k: round(float(v), 5) for k, v in fit.items()},
+        },
+    }
+
+
 def analyze_face_mesh(
     mesh_obj: bpy.types.Object,
     auto_weld: bool = True,
@@ -1034,9 +1330,27 @@ def analyze_face_mesh(
         boundary_loops = _find_boundary_loops(bm)
 
         # Find the component that actually owns the face/head (may be Comp 0 on Thanos OR head-only Comp 0 on Boy!)
+        # Caps/helmets are separate shells that can hold MORE verts in the head band than the
+        # face itself (奶龙's cap: 5252 vs face 2068), hijacking projection and mouth scans.
+        # The face component must reach into the lower half of the head; floating headwear does not.
         head_vert_indices = {v.index for v in head_verts}
-        main_head_comp = max(comps, key=lambda c: len(c & head_vert_indices)) if comps else set()
         raw_head_h = max(z_top - z_head_lo, 1e-4)
+        face_zmin_limit = z_head_lo + 0.25 * raw_head_h
+        _comp_rows = [(len(c & head_vert_indices), c) for c in comps if c]
+        _face_rows = [
+            (n_c, c) for n_c, c in _comp_rows
+            if min(world_coords[i].z for i in c) <= face_zmin_limit
+        ]
+        _pool = _face_rows if _face_rows else _comp_rows
+        main_head_comp = max(_pool, key=lambda t: t[0])[1] if _pool else set()
+
+        # ---- 3B. TEXTURE-GUIDED FRONT PROJECTION (3.2.0, realistic sealed faces) ----
+        painted: Dict[str, Any] = {}
+        try:
+            painted = _detect_painted_features(
+                mesh_obj, bm, world_coords, main_head_comp, center_x, z_head_lo, z_top, head_w, forward_sign)
+        except Exception as exc:  # never block the legacy geometric route
+            painted = {"error": str(exc)}
 
         # ---- 4. HAIR-IMMUNE EYE DETECTION FIRST! ----
         # (Finding eyes FIRST gives us exact face scale & blocks spiky hair from fooling nose/mouth!)
@@ -1096,10 +1410,54 @@ def analyze_face_mesh(
             and len(eye_islands["R"]["verts"]) >= 12
         )
         eyes_info: Dict[str, Any] = {}
+        painted_eye_entries: Dict[str, Dict[str, Any]] = {}
+        p_eyes = painted.get("eyes") or {}
+        had_eye_islands = bool(eye_islands)
+        stylized_painted = bool(p_eyes) and p_eyes.get("source") == "stylized_blob"
+        if p_eyes and float(p_eyes.get("confidence", 0.0)) >= 0.35 and not stylized_painted:
+            # Geometric eye candidates must coincide with the painted eyes; boundary loops of
+            # hair cards / bang strands elsewhere in the eye band are not eye structures.
+            def _near_painted(side_k: str, ctr_v: Vector) -> bool:
+                ap_k = p_eyes.get(side_k) or {}
+                if not ap_k:
+                    return False
+                w_k = float(ap_k["width"])
+                return (float(ap_k["x_min"]) - 0.25 * w_k <= ctr_v.x <= float(ap_k["x_max"]) + 0.25 * w_k
+                        and float(ap_k["z_min"]) - 0.35 * w_k <= ctr_v.z <= float(ap_k["z_max"]) + 0.35 * w_k)
+            eyelid_openings = {k: v for k, v in eyelid_openings.items() if _near_painted(k, v["center"])}
+            eye_back_loops = {k: v for k, v in eye_back_loops.items() if _near_painted(k, v["back_center"])}
+            eye_islands = {k: v for k, v in eye_islands.items() if _near_painted(k, v["center"])}
+        real_eye_geometry = bool(eyelid_openings) or bool(eye_back_loops)
+        if (p_eyes and float(p_eyes.get("confidence", 0.0)) >= 0.35
+                and (stylized_painted or not real_eye_geometry)
+                and not (stylized_painted and had_eye_islands)):
+            for side_p in ("L", "R"):
+                ent = _painted_eye_entry(painted, side_p, center_x, head_w, forward_sign)
+                if ent is not None:
+                    painted_eye_entries[side_p] = ent
+            if len(painted_eye_entries) != 2:
+                painted_eye_entries = {}
+            else:
+                eL, eR = painted_eye_entries["L"], painted_eye_entries["R"]
+                r_avg = round(0.5 * (eL["radius"] + eR["radius"]), 5)
+                z_avg = 0.5 * (eL["center"][2] + eR["center"][2])
+                y_avg = 0.5 * (eL["center"][1] + eR["center"][1])
+                for e_ in (eL, eR):
+                    e_["radius"] = r_avg
+                    e_["center"][2] = round(z_avg, 5)
+                    if abs(eL["center"][1] - eR["center"][1]) <= 0.0018:
+                        e_["center"][1] = round(y_avg, 5)
+                    e_["back_rim_center"] = list(e_["center"])
+                    iris_d = float((e_["painted_aperture"].get("iris") or {}).get("diameter", 0.0))
+                    if iris_d > 0:
+                        e_["suggested_iris_ratio"] = round(max(0.30, min(0.62, 0.5 * iris_d / r_avg)), 4)
         for side, sgn in (("L", 1.0), ("R", -1.0)):
             opening = eyelid_openings.get(side)
             island = eye_islands.get(side)
             bloop = eye_back_loops.get(side)
+            if side in painted_eye_entries:
+                eyes_info[side] = painted_eye_entries[side]
+                continue
 
             if island is not None and (opening is not None or dual_large_islands):
                 # Separate eyeball island/sphere (Boy's 133-vert, ipme's 81-vert, Nailong's 305-vert,
@@ -1137,6 +1495,21 @@ def analyze_face_mesh(
                             "y_front": round(opening["y_front"], 5),
                         },
                     }
+
+                    # Protruding globe eyes that merely poke through the painted opening (mascots
+                    # like Nailong) have no forward-wrapping eyelid skin: a skin blink crumples
+                    # into flaps. Rigid rotating eyelid shells are the robust treatment when the
+                    # eyeball's front pole reaches the aperture's front plane AND the opening is
+                    # at least as tall as the globe radius (fully exposed mascot ball, e.g.
+                    # Nailong). Slim lid-covered anime eyes (ipme: opening ~0.8 r tall) keep
+                    # their sculpted skin blink.
+                    pole_fwd = island["front_pt"].y * forward_sign
+                    ap_fwd = float(opening["y_front"]) * forward_sign
+                    ap_h = float(opening["z_max"]) - float(opening["z_min"])
+                    if pole_fwd >= ap_fwd - 0.02 * fit_r and ap_h >= 1.0 * fit_r:
+                        info_entry["has_open_eyelid_loop"] = False
+                        info_entry["has_recessed_eyelid_socket"] = False
+                        info_entry.pop("eyelid_aperture", None)
                 else:
                     # Distinguish between:
                     # (a) Sculpted recessed eyelid sockets with a sealed backing behind the eyeball
@@ -1453,6 +1826,13 @@ def analyze_face_mesh(
                 and abs(ctr.x - center_x) < 0.16 * head_w
                 and fwd_coord(ctr) < mouth_front_y_ref + 0.06 * head_d
             ):
+                # 3.2.0: a real tongue/teeth fragment is hidden behind the lips. Pieces lying
+                # on the visible skin surface (beard cards, leftover UV patches) are not removed.
+                p_img = painted.get("image")
+                if p_img is not None:
+                    d_front = p_img.depth_at(ctr.x, ctr.z, 2)
+                    if d_front is not None and fwd_coord(ctr) > d_front - 0.03 * head_d:
+                        continue
                 tongue_island_verts.extend(sorted(comp))
 
         # Interior mouth boundary loops (broken teeth curtain OR open-back mouth trough!)
@@ -1625,6 +2005,49 @@ def analyze_face_mesh(
                 if outer_lip_pts:
                     lip_outer_y = max(outer_lip_pts, key=fwd_coord).y
 
+        # 3.2.0: texture-guided lip line for sealed realistic mouths (image projection, both
+        # lips and the parting line are measured from the painted vermilion).
+        painted_mouth: Dict[str, Any] = {}
+        p_img = painted.get("image")
+        if p_img is not None and painted.get("skin") is not None and not mouth_boundary_loops:
+            try:
+                from . import face_projection as fp
+                sep_ref = max(eye_sep, 0.25 * head_w)
+                painted_mouth = fp.detect_painted_mouth(
+                    p_img, painted["skin"], center_x,
+                    (center_x - 0.75 * sep_ref, center_x + 0.75 * sep_ref,
+                     max(z_chin + 0.04 * head_h, eye_z - 1.55 * sep_ref),
+                     min(nose_tip.z - 0.01 * head_h, eye_z - 0.20 * sep_ref)))
+            except Exception:
+                painted_mouth = {}
+        if painted_mouth and float(painted_mouth.get("confidence", 0.0)) >= 0.40:
+            curve = painted_mouth["curve"]
+            seam_w = curve[-1][0] - curve[0][0]
+            ext = 0.06 * seam_w  # painted vermilion fades slightly before the commissure
+            painted_seam = {
+                "center_z": round(float(painted_mouth["center_z"]), 5),
+                "x_min": round(float(curve[0][0] - ext), 5),
+                "x_max": round(float(curve[-1][0] + ext), 5),
+                "curve": [[round(curve[0][0] - ext, 5), round(curve[0][1], 5)]]
+                         + [[round(px_, 5), round(pz_, 5)] for px_, pz_ in curve]
+                         + [[round(curve[-1][0] + ext, 5), round(curve[-1][1], 5)]],
+                "peak_drop": 0.0,
+                "source": "front_projection",
+            }
+            sealed_geometry = not mouth_nm_edges and not tongue_island_verts
+            if sealed_geometry:
+                # Truly sealed lips: the painted parting line is the only evidence of the mouth.
+                has_oral_cavity = False
+                cavity_verts = []
+                mouth_z = float(painted_mouth["center_z"])
+                if painted_mouth.get("lip_front_depth") is not None:
+                    lip_outer_y = float(painted_mouth["lip_front_depth"]) * forward_sign
+                cleft_above_chin_fold = False
+            elif abs(float(painted_mouth["center_z"]) - mouth_z) > 0.03 * head_h:
+                # Closed lips fused in front of a real cavity bag (e.g. Meshy realistic heads):
+                # keep the cavity route, but never trust a geometric crease far from the lips.
+                mouth_z = float(painted_mouth["center_z"])
+
         # Measure mouth corners strictly from genuine vertical lip-fold normals (never random cheek valence!)
         corner_candidates_l = []
         corner_candidates_r = []
@@ -1670,6 +2093,11 @@ def analyze_face_mesh(
                 mouth_corner_l.x = center_x + mouth_half_w
             if half_w_r < 0.32 * eye_sep or half_w_r > 0.90 * eye_sep:
                 mouth_corner_r.x = center_x - mouth_half_w
+
+        if painted_seam is not None and painted_seam.get("source") == "front_projection" and not mouth_boundary_loops:
+            if 0.20 * eye_sep <= 0.5 * (painted_seam["x_max"] - painted_seam["x_min"]) <= 0.90 * eye_sep:
+                mouth_corner_r.x = float(painted_seam["x_min"])
+                mouth_corner_l.x = float(painted_seam["x_max"])
 
         # Also check existing mouth boundary loop width (very accurate on Boy & Thanos!)
         if mouth_boundary_loops:
@@ -1740,13 +2168,65 @@ def analyze_face_mesh(
         skin_srgb, skin_hex = _sample_face_skin_rgb(
             mesh_obj, bm, world_coords, nmat, center_x, mouth_z, eye_z, head_h, head_w, forward_sign
         )
-        iris_srgb, iris_hex, sampled_pupil_ratio = _sample_eye_iris_rgb(
-            mesh_obj, bm, world_coords, eye_islands, forward_sign
+        stylized_proportion = (avg_eye_r / max(head_h, 1e-4)) > 0.095
+        (iris_srgb, iris_hex, sampled_pupil_ratio,
+         island_sclera, island_iris_ratio) = _sample_eye_iris_rgb(
+            mesh_obj, bm, world_coords, eye_islands, forward_sign,
+            stylized=stylized_proportion
         )
+        painted_eye_mode = all(eyes_info[s_]["mode"] == "painted_sealed" for s_ in ("L", "R"))
+        if painted.get("skin") is not None:
+            sk = [round(float(np.clip(c_, 0.0, 1.0)), 4) for c_ in painted["skin"]]
+            skin_srgb, skin_hex = sk, "#{:02x}{:02x}{:02x}".format(*[int(c_ * 255) for c_ in sk])
+        # Reference from the original paint under the front projection: the whole coloured
+        # eye disc (iris + coloured sclera), its pupil fraction and the sclera paint colour.
+        ref_irises: List[Dict[str, Any]] = []
+        ref_sclera: List[Any] = []
+        if p_eyes and float(p_eyes.get("confidence", 0.0)) >= 0.50:
+            for s_ in ("L", "R"):
+                ent = p_eyes.get(s_) or {}
+                if ent.get("iris"):
+                    ref_irises.append(ent["iris"])
+                sc = ent.get("sclera_rgb")
+                if isinstance(sc, (list, tuple)) and len(sc) >= 3:
+                    ref_sclera.append(sc)
+        if painted_eye_mode and ref_irises:
+            rgb_i = np.median(np.array([i_["rgb"] for i_ in ref_irises]), axis=0)
+            lum_i = float(0.299 * rgb_i[0] + 0.587 * rgb_i[1] + 0.114 * rgb_i[2])
+            if lum_i < 0.11:
+                # Very dark painted irises are mostly pupil + lash shadow; keep the hue but lift
+                # the value so the generated iris shows natural radial detail.
+                rgb_i = np.clip(rgb_i * (0.11 / max(lum_i, 1e-4)), 0.0, 1.0)
+            iris_srgb = [round(float(c_), 4) for c_ in rgb_i]
+            iris_hex = "#{:02x}{:02x}{:02x}".format(*[int(c_ * 255) for c_ in iris_srgb])
+            pf = float(np.median([i_["pupil_area_fraction"] for i_ in ref_irises]))
+            # A pupil indistinguishable from the iris paint gives no reliable size.
+            sampled_pupil_ratio = round(max(0.24, min(0.54, math.sqrt(pf))), 3) if pf < 0.75 else None
+        elif stylized_proportion and had_eye_islands:
+            # Island eyes: the original eyeball texture is the reference. Keep its iris
+            # colour and the raster-measured pupil/iris sizes; the eye paint on the face
+            # (socket shading) is NOT the eye and must not tint it.
+            if island_iris_ratio:
+                for s_ in ("L", "R"):
+                    eyes_info[s_]["suggested_iris_ratio"] = float(island_iris_ratio)
+        elif stylized_proportion and ref_irises:
+            # Painted stylized eyes whose paint could not be adopted: blend the projected
+            # paint with the sampled island texture as a last-resort reference.
+            rgb_p = np.median(np.array([i_["rgb"] for i_ in ref_irises]), axis=0)
+            lum_p = float(0.299 * rgb_p[0] + 0.587 * rgb_p[1] + 0.114 * rgb_p[2])
+            if lum_p < 0.10:
+                rgb_p = np.clip(rgb_p * (0.10 / max(lum_p, 1e-4)), 0.0, 1.0)
+            rgb_i = (0.65 * np.asarray(rgb_p, dtype=np.float64)
+                     + 0.35 * np.asarray(iris_srgb, dtype=np.float64)) if iris_srgb is not None else rgb_p
+            iris_srgb = [round(float(np.clip(c_, 0.0, 1.0)), 4) for c_ in rgb_i]
+            iris_hex = "#{:02x}{:02x}{:02x}".format(*[int(c_ * 255) for c_ in iris_srgb])
+            pf = float(np.median([i_["pupil_area_fraction"] for i_ in ref_irises]))
+            sampled_pupil_ratio = round(max(0.24, min(0.54, math.sqrt(pf))), 3) if pf < 0.75 else None
 
         # ---- 8. DETECT STYLIZED/CARTOON PROPORTION RATIO ----
         # Large eyes (eye_radius / face_h > 0.095) indicate stylized/Pixar/anime/mascot proportions!
-        is_stylized = (avg_eye_r / max(head_h, 1e-4)) > 0.095
+        is_stylized = stylized_proportion
+        style_class = "stylized" if is_stylized else ("realistic" if painted_eye_mode else "unknown")
 
         appearance_dict: Dict[str, Any] = {
             "skin_srgb": skin_srgb,
@@ -1757,6 +2237,16 @@ def analyze_face_mesh(
             appearance_dict["sampled_iris_hex"] = iris_hex
         if sampled_pupil_ratio is not None:
             appearance_dict["sampled_pupil_ratio"] = sampled_pupil_ratio
+        sclera_src = None
+        if painted_eye_mode and ref_sclera:
+            sclera_src = np.median(np.array(ref_sclera, dtype=np.float64), axis=0)
+        elif stylized_proportion and island_sclera:
+            sclera_src = np.asarray(island_sclera, dtype=np.float64)
+        if sclera_src is not None:
+            appearance_dict["sampled_sclera_srgb"] = [
+                round(float(np.clip(c_, 0.0, 1.0)), 4) for c_ in sclera_src]
+        if stylized_proportion and had_eye_islands and island_iris_ratio:
+            appearance_dict["sampled_iris_ratio"] = float(island_iris_ratio)
 
         report: Dict[str, Any] = {
             "mesh_name": mesh_obj.name,
@@ -1772,6 +2262,15 @@ def analyze_face_mesh(
             "forward_axis": "-Y" if forward_sign < 0 else "+Y",
             "forward_sign": forward_sign,
             "is_stylized_proportions": is_stylized,
+            "style_class": style_class,
+            "painted_features": {
+                "available": bool(painted.get("image") is not None),
+                "eyes_confidence": float((painted.get("eyes") or {}).get("confidence", 0.0)),
+                "eyes_used": bool(painted_eye_mode),
+                "mouth_confidence": float(painted_mouth.get("confidence", 0.0)) if painted_mouth else 0.0,
+                "mouth_used": bool(painted_seam is not None and painted_seam.get("source") == "front_projection"),
+                "error": painted.get("error"),
+            },
             "has_prominent_nose": has_prominent_nose,
             "head_bounds": {
                 "center_x": round(center_x, 5),

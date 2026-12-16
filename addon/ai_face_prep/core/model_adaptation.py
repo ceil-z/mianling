@@ -86,3 +86,30 @@ def safe_generated_lash_color(rgb):
         return tuple(v*scale for v in vals)
     except (TypeError,ValueError,OverflowError):
         return fallback
+
+
+STYLE_MODES = ("AUTO", "REALISTIC", "STYLIZED")
+
+def apply_style_override(analysis, mode="AUTO", general=""):
+    """3.2.0: let the user (or an explicit description) decide realistic vs stylized.
+
+    AUTO keeps the measured proportions unless the description explicitly says
+    realistic/真人/写实 or cartoon/卡通/二次元. Returns the effective style class.
+    """
+    if not isinstance(analysis, dict):
+        return "unknown"
+    mode = mode if mode in STYLE_MODES else "AUTO"
+    t = str(general or "").lower()
+    if mode == "AUTO":
+        if re.search(r"写实|真人|真实人物|\brealistic\b|\bphotoreal", t):
+            mode = "REALISTIC"
+        elif re.search(r"卡通|二次元|q版|动漫|\b(?:cartoon|anime|chibi|stylized)\b", t):
+            mode = "STYLIZED"
+    if mode == "REALISTIC":
+        analysis["is_stylized_proportions"] = False
+        analysis["style_class"] = "realistic"
+    elif mode == "STYLIZED":
+        analysis["is_stylized_proportions"] = True
+        analysis["style_class"] = "stylized"
+    analysis["style_source"] = "user" if mode != "AUTO" else "measured"
+    return analysis.get("style_class", "unknown")

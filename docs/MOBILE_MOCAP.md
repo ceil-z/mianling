@@ -1,6 +1,6 @@
 # 手机面部捕捉 / Mobile facial motion capture
 
-适用：面灵 MianLing 3.1.4，已有 ARKit 形态键及表情映射的角色。
+适用：面灵 MianLing 3.2.5，已有 ARKit 形态键及表情映射的角色。
 本指南使用现有 Live Link Face 接收器，不改变 Blender 插件源码或接收协议。
 
 ## 1. 安卓手机 / Android

@@ -19,7 +19,7 @@
 ```sh
 git init
 git add .
-git commit -m "Prepare MianLing 3.1.4 release candidate"
+git commit -m "Prepare MianLing 3.2.5 release candidate"
 git branch -M main
 git remote add origin https://github.com/YOUR-ACCOUNT/YOUR-REPOSITORY.git
 git push -u origin main
@@ -39,16 +39,16 @@ Settings → Secrets and variables → Actions → Variables → New repository 
 名称 `MIANLING_PUBLIC_RELEASE_APPROVED`，值 `true`。缺少该变量时仅构建和测试，不自动创建 Release。
 然后打 tag，必须与 `blender_manifest.toml` 和 `bl_info` 版本一致：
 ```sh
-git tag -a v3.1.4 -m "MianLing 3.1.4 preview"
-git push origin v3.1.4
+git tag -a v3.2.5 -m "MianLing 3.2.5 preview"
+git push origin v3.2.5
 ```
-工作流先构建、测试，全部通过且审核记录/变量满足时使用 GitHub 自带 GITHUB_TOKEN 创建 `v3.1.4` 草稿预发行。
+工作流先构建、测试，全部通过且审核记录/变量满足时使用 GitHub 自带 GITHUB_TOKEN 创建 `v3.2.5` 草稿预发行。
 不需要在脚本中保存 PAT。草稿不会自动公开；维护者核对版本说明、附件校验、许可证、CI/人工测试结果后，手动点击 Publish release。
 如果已有同名 Release，工作流不会覆盖。修改已公开版本应增加版本号，不移动已发布 tag。
 
 ## 4. 也可手动创建
-在全部测试及审查通过之后，GitHub Releases → Draft a new release → 选择 `v3.1.4`，
-粘贴 docs/RELEASE_NOTES.md 的内容；只上传同一版本的 `ai_face_prep-3.1.4.zip` 及 `SHA256SUMS.txt`，
+在全部测试及审查通过之后，GitHub Releases → Draft a new release → 选择 `v3.2.5`，
+粘贴 docs/RELEASE_NOTES.md 的内容；只上传同一版本的 `ai_face_prep-3.2.5.zip` 及 `SHA256SUMS.txt`，
 标记 pre-release。GitHub 自动生成 Source code ZIP/TAR 属于源码归档，不是第二种安装包。
 本地总包内的 Release 文件可用于测试；正式发布优先采用实际通过 CI 的产物。
 

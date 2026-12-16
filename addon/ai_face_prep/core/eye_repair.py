@@ -383,6 +383,1263 @@ def _carve_sealed_eye_socket(
     return len(eye_faces)
 
 
+def _subdivide_eye_region(bm, mw, eye_ctr: Vector, rad: float, forward_sign: float,
+                          reach: float = 2.0, passes: int = 1,
+                          pass_reaches: Optional[Tuple[float, ...]] = None) -> int:
+    """3.2.4 / 3.2.8: split every triangle of the eyelid region 1 -> 4 (neighbours fan-split).
+
+    AI heads are coarse around the eyes: wrapping the lids onto the globe and blinking then
+    shows large flat facets and spikes. New mid-edge vertices get interpolated UVs and
+    averaged bone weights, so texture and skinning are unchanged. Plain BMesh primitives
+    only (deterministic, no operator patterns / n-gons). `passes` repeats the split so the
+    eyelid rim and collar reach the higher resolution needed for smooth folded lids.
+    """
+    total_made = 0
+    reaches = list(pass_reaches) if pass_reaches else [float(reach)] * max(1, int(passes))
+    for pass_reach in reaches:
+        bm.verts.ensure_lookup_table()
+        ctr_fwd = eye_ctr.y * forward_sign
+        region = []
+        for f in bm.faces:
+            if len(f.verts) != 3:
+                continue
+            c = mw @ f.calc_center_median()
+            if math.hypot(c.x - eye_ctr.x, c.z - eye_ctr.z) > pass_reach * rad:
+                continue
+            fwd = c.y * forward_sign
+            if fwd <= ctr_fwd - 0.2 * rad or fwd > ctr_fwd + 2.2 * rad:
+                continue
+            region.append(f)
+        if not region:
+            break
+        region_set = set(region)
+        split_edges = {e for f in region for e in f.edges}
+        uv_layer = bm.loops.layers.uv.active
+        dl = bm.verts.layers.deform.active
+        mids: Dict[bmesh.types.BMEdge, bmesh.types.BMVert] = {}
+        for e in split_edges:
+            a, b = e.verts
+            m = bm.verts.new(0.5 * (a.co + b.co), a)
+            if dl is not None:
+                da, db, dm = a[dl], b[dl], m[dl]
+                keys = set(da.keys()) | set(db.keys())
+                for g in list(dm.keys()):
+                    if g not in keys:
+                        del dm[g]
+                for g in keys:
+                    dm[g] = 0.5 * (da.get(g, 0.0) + db.get(g, 0.0))
+            mids[e] = m
+        affected = set(region)
+        for e in split_edges:
+            for f in e.link_faces:
+                affected.add(f)
+        made = 0
+        for f in list(affected):
+            if not f.is_valid or len(f.verts) != 3:
+                continue
+            loops = list(f.loops)
+            vs = [l.vert for l in loops]
+            uvs = [l[uv_layer].uv.copy() for l in loops] if uv_layer is not None else [None] * 3
+            eds = [l.edge for l in loops]  # loop i edge goes vs[i] -> vs[i+1]
+            mid_v = [mids.get(e) for e in eds]
+            mid_uv = [(0.5 * (uvs[i] + uvs[(i + 1) % 3]) if uv_layer is not None else None) for i in range(3)]
+            if not any(mid_v):
+                continue
+            tris = []
+            V = [(vs[i], uvs[i]) for i in range(3)]
+            M = [((mid_v[i], mid_uv[i]) if mid_v[i] is not None else None) for i in range(3)]
+            n_split = sum(1 for m_ in M if m_ is not None)
+            if n_split == 3:
+                tris = [(V[0], M[0], M[2]), (M[0], V[1], M[1]), (M[2], M[1], V[2]), (M[0], M[1], M[2])]
+            elif n_split == 1:
+                i = next(k for k in range(3) if M[k] is not None)   # edge V[i] -> V[i+1]
+                a_, b_, c_ = V[i], V[(i + 1) % 3], V[(i + 2) % 3]
+                tris = [(a_, M[i], c_), (M[i], b_, c_)]
+            else:
+                # two split edges share the corner V[j] (edges j-1 and j are split)
+                j = next(k for k in range(3) if M[k] is not None and M[(k - 1) % 3] is not None)
+                mp, mn = M[(j - 1) % 3], M[j]            # mid of V[j-1]V[j], mid of V[j]V[j+1]
+                vj, vn, vp = V[j], V[(j + 1) % 3], V[(j - 1) % 3]
+                tris = [(mp, vj, mn), (mp, mn, vn), (mp, vn, vp)]
+            mi, sm = f.material_index, f.smooth
+            new_faces = []
+            for tri in tris:
+                try:
+                    nf = bm.faces.new([t[0] for t in tri])
+                except ValueError:
+                    continue
+                nf.material_index = mi
+                nf.smooth = sm
+                if uv_layer is not None:
+                    for lp, t in zip(nf.loops, tri):
+                        lp[uv_layer].uv = t[1]
+                new_faces.append(nf)
+            if new_faces:
+                bm.faces.remove(f)
+                made += len(new_faces)
+        for e in list(split_edges):
+            if e.is_valid and not e.link_faces:
+                bm.edges.remove(e)
+        for v in list(mids.values()):
+            if v.is_valid and not v.link_faces:
+                bm.verts.remove(v)
+        bm.verts.index_update(); bm.edges.index_update(); bm.faces.index_update()
+        bm.normal_update()
+    
+        total_made += made
+        if made == 0:
+            break
+    return total_made
+
+
+def _bake_eye_paint_texture(
+    bm: bmesh.types.BMesh,
+    mw,
+    eye_ctr: Vector,
+    rad: float,
+    forward_sign: float,
+    contour_world: List[List[float]],
+    tex_pack,
+    size: int = 256,
+) -> Optional[Dict[str, Any]]:
+    """3.2.8: re-project the ORIGINAL painted eye artwork (sclera / iris / pupil / catchlight /
+    painted lashes) from the source albedo atlas onto a front-planar texture for AI_Eye.
+
+    Generic for any sealed painted realistic eye: the source triangles overlapping the
+    measured aperture contour are rasterised in world (x, z) front projection and sampled
+    with barycentric UV interpolation, so the generated 3D globe keeps the character's own
+    hand-painted eye instead of a synthetic procedural iris. Pixels outside the contour are
+    extended with a smooth sclera tone so wide-open poses never reveal smeared skin.
+    """
+    if tex_pack is None or not contour_world or len(contour_world) < 6 or rad <= 1e-6:
+        return None
+    from .face_projection import point_in_polygon
+    import numpy as np
+
+    src_px, src_w, src_h = tex_pack
+    ec = np.array([float(eye_ctr.x), float(eye_ctr.y), float(eye_ctr.z)], dtype=np.float64)
+    fs = float(forward_sign)
+    R = float(rad)
+    span = 1.06 * R
+    x0, x1, z0, z1 = ec[0] - span, ec[0] + span, ec[2] - span, ec[2] + span
+    W = H = max(64, int(size))
+    xs = x0 + (np.arange(W, dtype=np.float64) + 0.5) / W * (x1 - x0)
+    zs = z0 + (np.arange(H, dtype=np.float64) + 0.5) / H * (z1 - z0)
+    XX, ZZ = np.meshgrid(xs, zs)
+    poly = [(float(p[0]), float(p[2])) for p in contour_world]
+    inside = point_in_polygon(XX.ravel(), ZZ.ravel(), poly).reshape((H, W))
+    if not inside.any():
+        return None
+    uv_layer = bm.loops.layers.uv.active
+    if uv_layer is None:
+        return None
+
+    M3 = np.array([[float(mw[i][j]) for j in range(3)] for i in range(3)], dtype=np.float64)
+    Mt = np.array([float(mw[i][3]) for i in range(3)], dtype=np.float64)
+    vco_world: Dict[Any, np.ndarray] = {}
+
+    def _wco(v):
+        arr = vco_world.get(v)
+        if arr is None:
+            arr = M3 @ np.array([v.co.x, v.co.y, v.co.z], dtype=np.float64) + Mt
+            vco_world[v] = arr
+        return arr
+
+    pad = 0.25 * R
+    ctr_fwd = ec[1] * fs
+    rgb = np.zeros((H, W, 3), dtype=np.float32)
+    filled = np.zeros((H, W), dtype=bool)
+    best = np.full((H, W), -1e18, dtype=np.float64)
+    for f in bm.faces:
+        loops = list(f.loops)
+        if len(loops) < 3:
+            continue
+        cos = [_wco(l.vert) for l in loops]
+        fc = sum(cos) / float(len(cos))
+        if not (x0 - pad <= fc[0] <= x1 + pad and z0 - pad <= fc[2] <= z1 + pad):
+            continue
+        f_fwd = fc[1] * fs
+        if f_fwd <= ctr_fwd - 0.35 * R or f_fwd > ctr_fwd + 2.5 * R:
+            continue
+        uvs = [np.array([l[uv_layer].uv.x, l[uv_layer].uv.y], dtype=np.float64) for l in loops]
+        for ti in range(1, len(cos) - 1):
+            a, b, c = cos[0], cos[ti], cos[ti + 1]
+            ua, ub, uc = uvs[0], uvs[ti], uvs[ti + 1]
+            dminx = min(a[0], b[0], c[0]); dmaxx = max(a[0], b[0], c[0])
+            dminz = min(a[2], b[2], c[2]); dmaxz = max(a[2], b[2], c[2])
+            i0 = max(0, int((dminx - x0) / (x1 - x0) * W))
+            i1 = min(W, int((dmaxx - x0) / (x1 - x0) * W) + 2)
+            j0 = max(0, int((dminz - z0) / (z1 - z0) * H))
+            j1 = min(H, int((dmaxz - z0) / (z1 - z0) * H) + 2)
+            if i1 <= i0 or j1 <= j0:
+                continue
+            sub = inside[j0:j1, i0:i1]
+            if not sub.any():
+                continue
+            den = (b[2] - c[2]) * (a[0] - c[0]) + (c[0] - b[0]) * (a[2] - c[2])
+            if abs(den) < 1e-18:
+                continue
+            X = XX[j0:j1, i0:i1][sub]
+            Z = ZZ[j0:j1, i0:i1][sub]
+            l0 = ((b[2] - c[2]) * (X - c[0]) + (c[0] - b[0]) * (Z - c[2])) / den
+            l1 = ((c[2] - a[2]) * (X - c[0]) + (a[0] - c[0]) * (Z - c[2])) / den
+            l2 = 1.0 - l0 - l1
+            ok = (l0 >= -1e-6) & (l1 >= -1e-6) & (l2 >= -1e-6)
+            if not ok.any():
+                continue
+            fyf = l0 * a[1] + l1 * b[1] + l2 * c[1]
+            jj = np.where(sub)[0] + j0
+            ii = np.where(sub)[1] + i0
+            jj = jj[ok]; ii = ii[ok]; fyf = fyf[ok]
+            better = fyf > best[jj, ii]
+            if not better.any():
+                continue
+            jj = jj[better]; ii = ii[better]
+            L0 = l0[ok][better]; L1 = l1[ok][better]; L2 = l2[ok][better]
+            uv = L0[:, None] * ua + L1[:, None] * ub + L2[:, None] * uc
+            sx = np.clip((uv[:, 0] % 1.0) * src_w - 0.5, 0.0, src_w - 1.0)
+            sy = np.clip((uv[:, 1] % 1.0) * src_h - 0.5, 0.0, src_h - 1.0)
+            ix0 = sx.astype(np.int32); iy0 = sy.astype(np.int32)
+            ix1 = np.minimum(ix0 + 1, src_w - 1); iy1 = np.minimum(iy0 + 1, src_h - 1)
+            tx = (sx - ix0)[:, None].astype(np.float32)
+            ty = (sy - iy0)[:, None].astype(np.float32)
+            c00 = src_px[iy0, ix0, :3]; c10 = src_px[iy0, ix1, :3]
+            c01 = src_px[iy1, ix0, :3]; c11 = src_px[iy1, ix1, :3]
+            col = (c00 * (1.0 - tx) + c10 * tx) * (1.0 - ty) + (c01 * (1.0 - tx) + c11 * tx) * ty
+            rgb[jj, ii] = col
+            filled[jj, ii] = True
+            best[jj, ii] = fyf[better]
+
+    n_fill0 = int(filled.sum())
+    if n_fill0 < 24:
+        return None
+
+    base_cols = rgb[filled]
+    lum = 0.299 * base_cols[:, 0] + 0.587 * base_cols[:, 1] + 0.114 * base_cols[:, 2]
+    chroma = base_cols.max(axis=1) - base_cols.min(axis=1)
+    pale = (lum > 0.45) & (lum < 0.96) & (chroma < 0.16)
+    if int(pale.sum()) >= 12:
+        sclera = np.median(base_cols[pale], axis=0)
+    else:
+        sclera = np.median(base_cols, axis=0)
+    sclera = np.clip(sclera, 0.05, 0.98).astype(np.float32)
+
+    # Extend the eye artwork outward: boundary pixels blend the nearby painted edge with the
+    # sclera tone, then fade to pure sclera so wide-open poses stay clean.
+    work_rgb = rgb.copy()
+    work_filled = filled.copy()
+    for layer in range(1, max(W, H) + 2):
+        if work_filled.all():
+            break
+        f = work_filled.astype(np.float32)
+        pr = np.pad(work_rgb, ((1, 1), (1, 1), (0, 0)), mode="edge")
+        pf = np.pad(f, ((1, 1), (1, 1)), mode="constant")
+        acc = np.zeros_like(work_rgb)
+        cnt = np.zeros((H, W), dtype=np.float32)
+        for dy in (0, 1, 2):
+            for dx in (0, 1, 2):
+                if dy == 1 and dx == 1:
+                    continue
+                sh_r = pr[dy:dy + H, dx:dx + W]
+                sh_f = pf[dy:dy + H, dx:dx + W]
+                acc += sh_r * sh_f[:, :, None]
+                cnt += sh_f
+        new = (~work_filled) & (cnt > 0.0)
+        if not new.any():
+            break
+        avg = acc[new] / cnt[new][:, None]
+        near_w = max(0.0, 1.0 - layer / 10.0) ** 1.5
+        col_new = sclera[None, :] * (1.0 - near_w) + avg * near_w
+        rgb[new] = col_new
+        work_rgb[new] = col_new
+        work_filled |= new
+    if not work_filled.all():
+        rgb[~work_filled] = sclera
+
+    rgba = np.ones((H, W, 4), dtype=np.float32)
+    rgba[:, :, :3] = np.clip(rgb, 0.0, 1.0)
+    return {
+        "rgba": rgba, "x0": x0, "x1": x1, "z0": z0, "z1": z1, "size": W,
+        "filled_pixels": n_fill0, "sclera_rgb": [float(v) for v in sclera],
+    }
+
+
+def _apply_eye_paint_material(
+    eye_obj: bpy.types.Object,
+    paint_tex: Dict[str, Any],
+    side: str,
+    eye_material: Optional[bpy.types.Material] = None,
+) -> bool:
+    """3.2.8: planar front-project the re-baked painted eye texture onto AI_Eye and assign a
+    dedicated copy of the eye optics material sampling that image (keeps wet coat/specular)."""
+    from .texture_generator import _create_blender_image
+    me = eye_obj.data
+    if me is None or len(me.loops) == 0:
+        return False
+    img = _create_blender_image(f"AI_EyePaint_{side}", paint_tex["rgba"], is_data=False, pack=True, fresh=True)
+    img.colorspace_settings.name = "sRGB"
+    uv_layer = me.uv_layers.get("UVMap") if len(me.uv_layers) else None
+    if uv_layer is None:
+        uv_layer = me.uv_layers[0] if len(me.uv_layers) else me.uv_layers.new(name="UVMap")
+    x0, x1, z0, z1 = paint_tex["x0"], paint_tex["x1"], paint_tex["z0"], paint_tex["z1"]
+    mw = eye_obj.matrix_world
+    vco = [mw @ v.co for v in me.vertices]
+    dx_inv = 1.0 / max(x1 - x0, 1e-9)
+    dz_inv = 1.0 / max(z1 - z0, 1e-9)
+    for li, loop in enumerate(me.loops):
+        w = vco[loop.vertex_index]
+        u = min(1.0, max(0.0, (w.x - x0) * dx_inv))
+        v = min(1.0, max(0.0, (w.z - z0) * dz_inv))
+        uv_layer.data[li].uv = (u, v)
+
+    src_mat = me.materials[0] if (len(me.materials) and me.materials[0] is not None) else eye_material
+    if src_mat is not None:
+        mat = src_mat.copy()
+        mat.name = f"AI_Eye_Mat_Optics_Painted_{side}"
+    else:
+        mat = bpy.data.materials.new(name=f"AI_Eye_Mat_Optics_Painted_{side}")
+    mat.use_nodes = True
+    nt = mat.node_tree
+    bsdf = next((n for n in nt.nodes if n.type == "BSDF_PRINCIPLED"), None)
+    if bsdf is None:
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        out = next((n for n in nt.nodes if n.type == "OUTPUT_MATERIAL"), None)
+        if out is None:
+            out = nt.nodes.new("ShaderNodeOutputMaterial")
+        nt.links.new(bsdf.outputs.get("BSDF"), out.inputs.get("Surface"))
+    for inp_name in ("Base Color", "Roughness", "Normal"):
+        inp = bsdf.inputs.get(inp_name)
+        if inp is not None and inp.is_linked:
+            for lk in list(inp.links):
+                nt.links.remove(lk)
+    try:
+        bsdf.inputs["Roughness"].default_value = 0.16
+    except Exception:
+        pass
+    tex = nt.nodes.new("ShaderNodeTexImage")
+    tex.name = f"AI_EyePaintTex_{side}"
+    tex.label = "Original painted eye projection"
+    tex.image = img
+    tex.interpolation = "Linear"
+    tex.extension = "EXTEND"
+    nt.links.new(tex.outputs.get("Color"), bsdf.inputs["Base Color"])
+    mat["afp_eye_paint_projection"] = "front_planar_v1"
+    me.materials.clear()
+    me.materials.append(mat)
+    me.update()
+    return True
+
+
+def _carve_painted_eye_aperture(
+    bm: bmesh.types.BMesh,
+    mw,
+    eye_ctr: Vector,
+    rad: float,
+    forward_sign: float,
+    contour_world: List[List[float]],
+    tex_pack=None,
+    paint_colors: Optional[List[List[float]]] = None,
+    skin_rgb: Optional[List[float]] = None,
+) -> Tuple[int, List[bmesh.types.BMVert], List[bmesh.types.BMVert]]:
+    """3.2.0: open a sealed eye whose sclera/iris are only painted on the skin.
+
+    The aperture follows the measured painted eyelid contour (front projection), so the
+    painted lash line stays on the lids and no painted sclera/iris is left behind. The new
+    rim is snapped onto the contour, then a two-ring inner sleeve (lid thickness + socket)
+    is extruded around the eyeball and closed at the back.
+    Returns (deleted_faces, rim_verts, sleeve_verts).
+    """
+    from .face_projection import closest_point_on_polyline, point_in_polygon
+    import numpy as np
+
+    _subdivide_eye_region(bm, mw, eye_ctr, rad, forward_sign, pass_reaches=(2.0, 1.32))
+    bm.verts.ensure_lookup_table()
+    bm.faces.ensure_lookup_table()
+    mw_inv = mw.inverted()
+    nmat = world_normal_matrix(mw)
+    poly = [(float(p[0]), float(p[2])) for p in contour_world]
+    if len(poly) < 6:
+        return 0, [], []
+    xs = [p[0] for p in poly]
+    zs = [p[1] for p in poly]
+    pad = 0.25 * rad
+    x_lo, x_hi, z_lo, z_hi = min(xs) - pad, max(xs) + pad, min(zs) - pad, max(zs) + pad
+    ctr_fwd = eye_ctr.y * forward_sign
+    rim_fwd = [float(p[1]) * forward_sign for p in contour_world]
+    min_rim_fwd = min(rim_fwd)
+
+    cand = []
+    cents = []
+    for f in bm.faces:
+        c = mw @ f.calc_center_median()
+        if not (x_lo <= c.x <= x_hi and z_lo <= c.z <= z_hi):
+            continue
+        fwd = c.y * forward_sign
+        # Only the visible painted surface: in front of the eyeball centre and not far behind
+        # the lid margins (the cavity, back of head or inner nose are never touched).
+        if fwd <= ctr_fwd or fwd < min_rim_fwd - 0.45 * rad:
+            continue
+        # Inside the painted aperture every face in this depth band belongs to the painted
+        # eye surface or to the small canthus fold pockets of AI meshes (any orientation).
+        cand.append(f)
+        cents.append((c.x, c.z))
+    if not cand:
+        return 0, [], []
+    arr = np.array(cents, dtype=np.float64)
+    inside = point_in_polygon(arr[:, 0], arr[:, 1], poly)
+    eye_faces = [f for f, ok in zip(cand, inside) if ok]
+    if not eye_faces:
+        return 0, [], []
+    bmesh.ops.delete(bm, geom=eye_faces, context="FACES")
+    deleted = len(eye_faces)
+
+    def _boundary_near():
+        out = []
+        for e in bm.edges:
+            if not e.is_boundary:
+                continue
+            m = mw @ (0.5 * (e.verts[0].co + e.verts[1].co))
+            if x_lo <= m.x <= x_hi and z_lo <= m.z <= z_hi and (m.y * forward_sign) > ctr_fwd:
+                out.append(e)
+        return out
+
+    # 3.2.7c: remove every remaining face that overlaps the painted aperture interior:
+    #  * "ears": thin boundary faces with >= 2 open edges sticking into the hole;
+    #  * straddlers: faces with any vertex inside the contour (the centre-inside test keeps
+    #    triangles whose centre is outside; once snapped/wrapped they sit on the globe in front
+    #    of the iris as jagged skin teeth);
+    #  * AI fold pockets (non-manifold / back-facing slivers in the lid band).
+    # Deleting faces exposes new boundary faces, so iterate until the rim is clean.
+    from .mouth_repair import _edge_face_pairs
+    max_rim_fwd = max(rim_fwd)
+    span = max(xs) - min(xs)
+    fx_lo, fx_hi = min(xs) - 0.25 * span, max(xs) + 0.25 * span
+
+    def lid_band(c) -> bool:
+        f_ = c.y * forward_sign
+        return (fx_lo <= c.x <= fx_hi and z_lo <= c.z <= z_hi and f_ > ctr_fwd
+                and min_rim_fwd - 0.45 * rad <= f_ <= max_rim_fwd + 0.30 * rad)
+
+    for _ in range(8):
+        doomed: Set[bmesh.types.BMFace] = set()
+        for f in bm.faces:
+            if not f.is_valid:
+                continue
+            c = mw @ f.calc_center_median()
+            if not (fx_lo <= c.x <= fx_hi and z_lo <= c.z <= z_hi):
+                continue
+            cf = c.y * forward_sign
+            # Match the depth band that the lid-wrap pass later projects onto the globe
+            # (verts down to ctr_fwd - 0.2*rad are wrapped forward), otherwise socket-side
+            # triangles just behind the eye centre get pushed onto the sclera.
+            if cf < ctr_fwd - 0.30 * rad:
+                continue
+            wv = [mw @ v.co for v in f.verts]
+            arr_v = np.array([(w.x, w.z) for w in wv], dtype=np.float64)
+            # Vertex-inside OR centre-inside: after the first pass, small triangles whose
+            # three vertices sit just outside a curved contour can still have their centre
+            # inside and their surface over the iris once wrapped onto the globe.
+            if point_in_polygon(arr_v[:, 0], arr_v[:, 1], poly).any() or \
+                    point_in_polygon(np.array([c.x]), np.array([c.z]), poly)[0]:
+                doomed.add(f)
+        for e in _boundary_near():
+            f = e.link_faces[0]
+            if sum(1 for fe in f.edges if fe.is_boundary) >= 2:
+                c = mw @ f.calc_center_median()
+                if point_in_polygon(np.array([c.x]), np.array([c.z]), poly)[0] or \
+                        closest_point_on_polyline((c.x, c.z), poly)[2] < 0.12 * rad:
+                    doomed.add(f)
+        for e in bm.edges:
+            if len(e.link_faces) <= 2:
+                continue
+            if not lid_band(mw @ (0.5 * (e.verts[0].co + e.verts[1].co))):
+                continue
+            pairs = _edge_face_pairs(e)
+            keep = set(pairs[0]) if pairs else set()
+            doomed |= set(e.link_faces) - keep
+        for f in bm.faces:
+            if not f.is_valid:
+                continue
+            c = mw @ f.calc_center_median()
+            if not lid_band(c):
+                continue
+            if (nmat @ f.normal).normalized().y * forward_sign > -0.15:
+                continue
+            if closest_point_on_polyline((c.x, c.z), poly)[2] < 0.30 * rad:
+                doomed.add(f)
+        doomed = {f for f in doomed if f.is_valid}
+        if not doomed:
+            break
+        bmesh.ops.delete(bm, geom=list(doomed), context="FACES")
+        deleted += len(doomed)
+
+    # 3.2.5: small holes left beside the aperture by the fold cleanup are closed with a
+    # triangle fan (centre vertex, averaged UV); only the main eye opening stays open.
+    def _boundary_groups():
+        es = [e for e in bm.edges if e.is_boundary and lid_band(mw @ (0.5 * (e.verts[0].co + e.verts[1].co)))]
+        adj_: Dict[bmesh.types.BMVert, List[bmesh.types.BMEdge]] = {}
+        for e in es:
+            for v in e.verts:
+                adj_.setdefault(v, []).append(e)
+        seen_: Set[bmesh.types.BMEdge] = set()
+        groups_ = []
+        for e in es:
+            if e in seen_:
+                continue
+            grp, st = [], [e]
+            seen_.add(e)
+            while st:
+                ce = st.pop()
+                grp.append(ce)
+                for v in ce.verts:
+                    for ne in adj_.get(v, []):
+                        if ne not in seen_:
+                            seen_.add(ne)
+                            st.append(ne)
+            groups_.append(grp)
+        return groups_
+
+    uv_l = bm.loops.layers.uv.active
+    groups = _boundary_groups()
+    if len(groups) > 1:
+        groups.sort(key=len, reverse=True)
+        for grp in groups[1:]:
+            if len(grp) > 24:
+                continue
+            vs = list({v for e in grp for v in e.verts})
+            # simple closed loop only
+            if any(sum(1 for e in grp if v in e.verts) != 2 for v in vs):
+                continue
+            ctr = sum((v.co for v in vs), Vector()) / len(vs)
+            cv = bm.verts.new(ctr, vs[0])
+            uv_acc = None
+            if uv_l is not None:
+                uvs_ = [lp[uv_l].uv for v in vs for lp in v.link_loops]
+                if uvs_:
+                    uv_acc = sum(uvs_, Vector((0.0, 0.0))) / len(uvs_)
+            for e in grp:
+                f0 = e.link_faces[0]
+                a_, b_ = e.verts
+                n_ = len(f0.verts)
+                ia = list(f0.verts).index(a_)
+                order = [b_, a_] if f0.verts[(ia + 1) % n_] == b_ else [a_, b_]
+                try:
+                    nf = bm.faces.new([order[0], order[1], cv], f0)
+                except ValueError:
+                    continue
+                if uv_l is not None:
+                    src_uv = {l.vert: l[uv_l].uv.copy() for l in f0.loops}
+                    for lp in nf.loops:
+                        if lp.vert in src_uv:
+                            lp[uv_l].uv = src_uv[lp.vert]
+                        elif uv_acc is not None:
+                            lp[uv_l].uv = uv_acc
+            deleted -= 0
+
+    rim_edges = _boundary_near()
+    if not rim_edges:
+        return deleted, [], []
+    # Keep the largest connected boundary loop (the aperture), ignore stray holes.
+    adj: Dict[bmesh.types.BMVert, List[bmesh.types.BMEdge]] = {}
+    for e in rim_edges:
+        for v in e.verts:
+            adj.setdefault(v, []).append(e)
+    seen: Set[bmesh.types.BMEdge] = set()
+    groups: List[List[bmesh.types.BMEdge]] = []
+    for e in rim_edges:
+        if e in seen:
+            continue
+        grp = []
+        st = [e]
+        seen.add(e)
+        while st:
+            ce = st.pop()
+            grp.append(ce)
+            for v in ce.verts:
+                for ne in adj.get(v, []):
+                    if ne not in seen:
+                        seen.add(ne)
+                        st.append(ne)
+        groups.append(grp)
+    rim_edges = max(groups, key=len)
+    rim_verts = list({v for e in rim_edges for v in e.verts})
+
+    # Snap the jagged triangle rim onto the measured painted contour (x/z only; the lid
+    # surface depth is preserved). The first inner ring follows halfway to avoid flips.
+    moved: Dict[bmesh.types.BMVert, Vector] = {}
+    rim_set = set(rim_verts)
+    for v in rim_verts:
+        wc = mw @ v.co
+        qx, qz, d = closest_point_on_polyline((wc.x, wc.z), poly)
+        if d > 0.65 * rad:
+            continue
+        delta = Vector((qx - wc.x, 0.0, qz - wc.z))
+        v.co = mw_inv @ (wc + delta)
+        moved[v] = delta
+    ring_delta: Dict[bmesh.types.BMVert, List[Vector]] = {}
+    for v, dlt in moved.items():
+        for e in v.link_edges:
+            o = e.other_vert(v)
+            if o not in rim_set:
+                ring_delta.setdefault(o, []).append(dlt)
+    for o, dls in ring_delta.items():
+        avg = sum(dls, Vector()) / len(dls)
+        wc = mw @ o.co
+        nx, nz = wc.x + 0.5 * avg.x, wc.z + 0.5 * avg.z
+        # The half-step follow must never drag lid skin inside the painted opening: once
+        # wrapped onto the globe such neighbours show as jagged skin teeth over the sclera.
+        if point_in_polygon(np.array([nx]), np.array([nz]), poly)[0]:
+            continue
+        o.co = mw_inv @ Vector((nx, wc.y, nz))
+
+    # 3.2.7d: snapping rim vertices onto a curved contour can fold a thin rim triangle into
+    # a chord lying across the aperture (all three vertices on the contour, centre inside the
+    # polygon). Remove such fins and refresh the rim loop before wrapping the lids.
+    rim_set = set(rim_verts)
+    chord: List[bmesh.types.BMFace] = []
+    for f in bm.faces:
+        if not f.is_valid or not all(v in rim_set for v in f.verts):
+            continue
+        c = mw @ f.calc_center_median()
+        if not (x_lo <= c.x <= x_hi and z_lo <= c.z <= z_hi):
+            continue
+        if (c.y * forward_sign) < ctr_fwd - 0.30 * rad:
+            continue
+        if point_in_polygon(np.array([c.x]), np.array([c.z]), poly)[0]:
+            chord.append(f)
+    if chord:
+        bmesh.ops.delete(bm, geom=chord, context="FACES")
+        deleted += len(chord)
+        rim_edges = _boundary_near()
+        adj_c: Dict[bmesh.types.BMVert, List[bmesh.types.BMEdge]] = {}
+        for e in rim_edges:
+            for v in e.verts:
+                adj_c.setdefault(v, []).append(e)
+        seen_c: Set[bmesh.types.BMEdge] = set()
+        grp_c: List[List[bmesh.types.BMEdge]] = []
+        for e in rim_edges:
+            if e in seen_c:
+                continue
+            grp = []
+            st = [e]
+            seen_c.add(e)
+            while st:
+                ce = st.pop()
+                grp.append(ce)
+                for v in ce.verts:
+                    for ne in adj_c.get(v, []):
+                        if ne not in seen_c:
+                            seen_c.add(ne)
+                            st.append(ne)
+            grp_c.append(grp)
+        if grp_c:
+            rim_edges = max(grp_c, key=len)
+            rim_verts = list({v for e in rim_edges for v in e.verts})
+            rim_set = set(rim_verts)
+
+    # 3.2.4: wrap the (flat) AI eyelids onto the globe. Each margin vertex moves along the
+    # view axis onto the globe surface (+2 %); beyond the silhouette it tucks just in front of
+    # the equator. The surrounding lid skin follows with a smooth falloff, and any skin left
+    # inside the globe is lifted out. No gap between lid and eyeball, no exposed corners.
+    import numpy as np
+    Rw = 1.02 * rad
+    # Round mascot eyes: the globe is sized to stay inside the painted contour, so the
+    # lids must NOT be dragged onto it (that produced forward "louver" flaps at the
+    # canthi). Only slit-shaped realistic fissures get the lid wrap.
+    tall_aperture = (max(zs) - min(zs)) >= 0.85 * max(max(xs) - min(xs), 1e-9)
+
+    def target_fwd(x, z):
+        d2 = (x - eye_ctr.x) ** 2 + (z - eye_ctr.z) ** 2
+        if d2 < Rw * Rw:
+            return ctr_fwd + math.sqrt(Rw * Rw - d2)
+        return ctr_fwd + 0.10 * rad
+
+    rim_dy_map: Dict[bmesh.types.BMVert, float] = {}
+    for v in rim_verts:
+        wc = mw @ v.co
+        rim_dy_map[v] = (0.0 if tall_aperture
+                         else target_fwd(wc.x, wc.z) - wc.y * forward_sign)
+    # Smooth the margin displacement along the rim loop (no zig-zag between neighbours).
+    rim_nb: Dict[bmesh.types.BMVert, List[bmesh.types.BMVert]] = {v: [] for v in rim_verts}
+    for e in rim_edges:
+        a_, b_ = e.verts
+        if a_ in rim_nb and b_ in rim_nb:
+            rim_nb[a_].append(b_)
+            rim_nb[b_].append(a_)
+    for _ in range(3):
+        nxt = {}
+        for v, dy in rim_dy_map.items():
+            nb = rim_nb.get(v) or []
+            nxt[v] = 0.5 * dy + 0.5 * (sum(rim_dy_map[w] for w in nb) / len(nb)) if nb else dy
+        rim_dy_map = nxt
+    rim_xz, rim_dy = [], []
+    for v in rim_verts:
+        wc = mw @ v.co
+        f_ = wc.y * forward_sign
+        dy = rim_dy_map[v]
+        f_new = f_ + dy
+        d2 = (wc.x - eye_ctr.x) ** 2 + (wc.z - eye_ctr.z) ** 2
+        if not tall_aperture and d2 < Rw * Rw:
+            f_new = max(f_new, ctr_fwd + math.sqrt(Rw * Rw - d2))
+        rim_xz.append((wc.x, wc.z))
+        rim_dy.append(f_new - f_)
+        v.co = mw_inv @ Vector((wc.x, f_new * forward_sign, wc.z))
+    rim_xz_a = np.array(rim_xz, dtype=np.float64)
+    rim_dy_a = np.array(rim_dy, dtype=np.float64)
+    D = 0.80 * rad
+    sigma = 0.35 * rad
+    wrapped: List[bmesh.types.BMVert] = []
+    hi_band = max_rim_fwd + 0.60 * rad
+    if not tall_aperture:
+        for v in bm.verts:
+            if v in rim_set or not v.link_faces:
+                continue
+            wc = mw @ v.co
+            f_ = wc.y * forward_sign
+            if not (x_lo - D <= wc.x <= x_hi + D and z_lo - D <= wc.z <= z_hi + D):
+                continue
+            if f_ <= ctr_fwd - 0.2 * rad or f_ > hi_band:
+                continue
+            d = np.hypot(rim_xz_a[:, 0] - wc.x, rim_xz_a[:, 1] - wc.z)
+            dmin = float(d.min())
+            if dmin >= D:
+                continue
+            wts = np.exp(-(d / sigma) ** 2)
+            dy = float((rim_dy_a * wts).sum() / max(wts.sum(), 1e-12))
+            t = dmin / D
+            fall = 1.0 - t * t * (3.0 - 2.0 * t)
+            f_new = f_ + fall * dy
+            # never leave lid skin inside the globe
+            d2 = (wc.x - eye_ctr.x) ** 2 + (wc.z - eye_ctr.z) ** 2
+            if d2 < Rw * Rw:
+                f_new = max(f_new, ctr_fwd + math.sqrt(Rw * Rw - d2))
+            v.co = mw_inv @ Vector((wc.x, f_new * forward_sign, wc.z))
+            wrapped.append(v)
+    # Depth-only relaxation of the wrapped lid skin: removes creases, keeps x/z (texture).
+    wrapped_set = set(wrapped)
+    for _ in range(4):
+        new_f = {}
+        for v in wrapped:
+            nb = [e.other_vert(v) for e in v.link_edges]
+            if not nb:
+                continue
+            wc = mw @ v.co
+            avg = sum(((mw @ o.co).y * forward_sign) for o in nb) / len(nb)
+            f_ = 0.5 * (wc.y * forward_sign) + 0.5 * avg
+            d2 = (wc.x - eye_ctr.x) ** 2 + (wc.z - eye_ctr.z) ** 2
+            if d2 < Rw * Rw:
+                f_ = max(f_, ctr_fwd + math.sqrt(Rw * Rw - d2))
+            new_f[v] = (wc, f_)
+        for v, (wc, f_) in new_f.items():
+            v.co = mw_inv @ Vector((wc.x, f_ * forward_sign, wc.z))
+
+    # Inner sleeve: ring 1 = eyelid margin thickness resting on the globe, ring 2 = socket
+    # behind the equator, then a back cap. Extruded faces inherit the rim UVs (lid colour).
+    # Tall mascot eyes use a globe-matched opening, so both rings are pulled onto / into
+    # the sphere: the socket shows the ball instead of a wide skin collar.
+    fwd_vec = Vector((0.0, forward_sign, 0.0))
+    sleeve: List[bmesh.types.BMVert] = []
+    cur_edges = rim_edges
+    for step in (1, 2):
+        ret = bmesh.ops.extrude_edge_only(bm, edges=cur_edges)
+        new_verts = [g for g in ret["geom"] if isinstance(g, bmesh.types.BMVert)]
+        new_edges = [g for g in ret["geom"] if isinstance(g, bmesh.types.BMEdge)]
+        for g in ret["geom"]:
+            if isinstance(g, bmesh.types.BMFace):
+                g.smooth = True
+        for v in new_verts:
+            wc = mw @ v.co
+            radial = Vector((wc.x - eye_ctr.x, 0.0, wc.z - eye_ctr.z))
+            if radial.length < 1e-9:
+                radial = Vector((1.0, 0.0, 0.0))
+            radial.normalize()
+            if tall_aperture:
+                if step == 1:
+                    q = eye_ctr + radial * (1.015 * rad) - fwd_vec * (0.02 * rad)
+                else:
+                    q = eye_ctr + radial * (0.90 * rad) - fwd_vec * (0.30 * rad)
+            elif step == 1:
+                dx = wc.x - eye_ctr.x
+                if abs(dx) > 0.98 * rad:
+                    # Canthus beyond the globe silhouette: a shallow web toward the eye
+                    # (caruncle-like) closes the corner instead of exposing the globe's side.
+                    q = wc - Vector((math.copysign(0.18 * rad, dx), 0.0, 0.0)) - fwd_vec * (0.06 * rad)
+                    d = q - eye_ctr
+                    if d.length < 1.03 * rad and d.length > 1e-9:
+                        q = eye_ctr + d.normalized() * (1.03 * rad)
+                else:
+                    # 3.2.7b: tuck the lid-thickness collar slightly INSIDE the eyeball sphere
+                    # (0.985 rad) instead of outside it (1.03 rad). Outside, the jagged rim
+                    # collar showed as skin-coloured flaps in front of the sclera; inside,
+                    # the opaque eyeball hides it and the lid rim meets the globe cleanly.
+                    q = eye_ctr + (wc - eye_ctr) * (0.985 / 1.02)
+            else:
+                q = eye_ctr + radial * (1.10 * rad) - fwd_vec * (0.40 * rad)
+            v.co = mw_inv @ q
+            sleeve.append(v)
+        cur_edges = [e for e in new_edges if e.is_boundary]
+    if cur_edges:
+        # Triangle fan to a centre point deep behind the globe: a non-planar n-gon cap
+        # could triangulate forward and show through the canthi.
+        ring_vs = list({v for e in cur_edges for v in e.verts})
+        apex_v = bm.verts.new(mw_inv @ (eye_ctr - fwd_vec * (0.95 * rad)), ring_vs[0])
+        sleeve.append(apex_v)
+        for e in cur_edges:
+            a_, b_ = e.verts
+            lf = e.link_faces[0] if e.link_faces else None
+            order = [a_, b_]
+            if lf is not None:
+                n = len(lf.verts)
+                ia = list(lf.verts).index(a_)
+                if lf.verts[(ia + 1) % n] == b_:
+                    order = [b_, a_]
+            try:
+                nf = bm.faces.new([order[0], order[1], apex_v])
+                if lf is not None:
+                    nf.material_index = lf.material_index
+                nf.smooth = True
+            except ValueError:
+                pass
+    # Canthus fold pockets (and any partial back cap) leave boundary loops that reach
+    # behind the globe centre; the lid rim itself never does. Close them with a fan so
+    # the socket shows no black cavity beside the eyeball.
+    bnd_es = [e for e in bm.edges if e.is_boundary]
+    adj_b: Dict[bmesh.types.BMVert, List[bmesh.types.BMEdge]] = {}
+    for e in bnd_es:
+        for v in e.verts:
+            adj_b.setdefault(v, []).append(e)
+    seen_b: Set[bmesh.types.BMEdge] = set()
+    for e0 in bnd_es:
+        if e0 in seen_b:
+            continue
+        grp, st = [], [e0]
+        seen_b.add(e0)
+        while st:
+            ce = st.pop()
+            grp.append(ce)
+            for v in ce.verts:
+                for ne in adj_b.get(v, []):
+                    if ne not in seen_b:
+                        seen_b.add(ne)
+                        st.append(ne)
+        vs = [v for v in {v for e in grp for v in e.verts} if v.is_valid]
+        if len(vs) < 3:
+            continue
+        ws = [mw @ v.co for v in vs]
+        if not all(x_lo - 0.60 * rad <= w.x <= x_hi + 0.60 * rad and
+                   z_lo - 0.60 * rad <= w.z <= z_hi + 0.60 * rad for w in ws):
+            continue
+        if not any(w.y * forward_sign < ctr_fwd - 0.25 * rad for w in ws):
+            continue
+        # Fan to a point BEHIND the deepest loop vertex: a centroid at average depth
+        # would flatten into a skin sheet hanging in front of the eyeball.
+        wx = sum(w.x for w in ws) / len(ws)
+        wz = sum(w.z for w in ws) / len(ws)
+        deep_fwd = min(w.y * forward_sign for w in ws) - 0.05 * rad
+        ctr_b = mw_inv @ Vector((wx, deep_fwd * forward_sign, wz))
+        cv = bm.verts.new(ctr_b, vs[0])
+        sleeve.append(cv)
+        for e in grp:
+            if len(e.link_faces) != 1:
+                continue
+            a_, b_ = e.verts
+            lf = e.link_faces[0]
+            n = len(lf.verts)
+            ia = list(lf.verts).index(a_)
+            order = [b_, a_] if lf.verts[(ia + 1) % n] == b_ else [a_, b_]
+            try:
+                nf = bm.faces.new([order[0], order[1], cv])
+                nf.material_index = lf.material_index
+                nf.smooth = True
+            except ValueError:
+                pass
+    if tex_pack is not None:
+        # 3.2.7b: original skin faces close to the carved rim still sampling the painted
+        # eye texture (pale sclera/caruncle wedges, tear-duct / corner paint) show as
+        # pale shards / brown smears around the new 3D eye once the painted interior is
+        # cut away. They are selected spatially around the contour (not only topologically
+        # attached to the rim) and slid back onto local skin texels.
+        poly_xz = [(float(p[0]), float(p[2])) for p in contour_world]
+
+        def _near_contour(x, z, lim):
+            best = 1e9
+            n_ = len(poly_xz)
+            for i_ in range(n_):
+                ax_, az_ = poly_xz[i_]
+                bx_, bz_ = poly_xz[(i_ + 1) % n_]
+                dx_ = bx_ - ax_
+                dz_ = bz_ - az_
+                l2_ = dx_ * dx_ + dz_ * dz_
+                t_ = 0.0 if l2_ < 1e-12 else max(0.0, min(1.0, ((x - ax_) * dx_ + (z - az_) * dz_) / l2_))
+                d_ = math.hypot(x - (ax_ + t_ * dx_), z - (az_ + t_ * dz_))
+                if d_ < best:
+                    best = d_
+            return best <= lim
+
+        clean_faces: Set[bmesh.types.BMFace] = set()
+        lim_ = 0.45 * rad
+        x_span = max(xs) - min(xs)
+        for f in bm.faces:
+            if not f.is_valid:
+                continue
+            c = mw @ f.calc_center_median()
+            cf = c.y * forward_sign
+            if cf < min_rim_fwd - 0.35 * rad or cf > max_rim_fwd + 0.35 * rad:
+                continue
+            if abs(c.x - eye_ctr.x) > 0.5 * x_span + lim_ * 1.2:
+                continue
+            if _near_contour(c.x, c.z, lim_):
+                clean_faces.add(f)
+        med_pt = min(contour_world, key=lambda p: abs(float(p[0])))
+        _clean_painted_rim_uvs(
+            bm, mw, rim_verts, sleeve, tex_pack, paint_colors,
+            skin_rgb=skin_rgb, clean_faces=clean_faces,
+            medial_canthus=(float(med_pt[0]), float(med_pt[2])),
+            rad=float(rad), depth_band=(min_rim_fwd, max_rim_fwd),
+            forward_sign=float(forward_sign))
+    return deleted, rim_verts, sleeve
+
+
+def _clean_painted_rim_uvs(bm, mw, rim_verts, sleeve_verts, tex_pack,
+                           paint_colors: Optional[List[List[float]]] = None,
+                           skin_rgb: Optional[List[float]] = None,
+                           clean_faces=None,
+                           medial_canthus=None,
+                           rad: float = 0.0,
+                           depth_band=None,
+                           forward_sign: float = -1.0) -> int:
+    """Replace painted eye texels on the lid margin, near-rim skin and socket sleeve.
+
+    3.2.7b: painted-eye texels are classified as pale sclera/caruncle paint (bright,
+    low-chroma texels plus the measured iris/sclera colours) and dark lash/corner paint.
+    - Rim and near-rim skin loops sampling pale paint are slid to the nearest skin texel
+      (along their own face first, then a local atlas search) instead of being collapsed
+      onto one far-away skin texel, which showed up as flat pale paper-like shards around
+      carved realistic eyes.
+    - Near the medial canthus, dark/brown corner paint (the painted tear-duct smudge) is
+      re-skinned the same way; the painted lash line on the lids is preserved.
+    - Sleeve faces touching the rim sample the repaired lid UV nearest to them so they
+      keep the local skin gradient; the deeper socket and back cap keep one shadowed
+      lid-margin colour. When the rim itself is painted (mascots painted in a single
+      colour) the atlas skin fallback is used for the sleeve instead.
+    """
+    uv_layer = bm.loops.layers.uv.active
+    if uv_layer is None or not rim_verts:
+        return 0
+    px, w_im, h_im = tex_pack
+    import numpy as np
+
+    paints = [tuple(float(c_) for c_ in c) for c in (paint_colors or []) if len(c) >= 3]
+
+    sleeve_set = {v for v in sleeve_verts if v.is_valid}
+    sleeve_faces = set()
+    for v in sleeve_set:
+        for f in v.link_faces:
+            if f.is_valid:
+                sleeve_faces.add(f)
+
+    # Texel masks built in row strips (low memory on 4K atlases).
+    pale_mask = np.zeros((h_im, w_im), dtype=bool)
+    dark_mask = np.zeros((h_im, w_im), dtype=bool)
+    for y0 in range(0, h_im, 512):
+        sl = px[y0:y0 + 512, :, :3]
+        r_ = sl[..., 0]
+        g_ = sl[..., 1]
+        b_ = sl[..., 2]
+        lum_ = 0.299 * r_ + 0.587 * g_ + 0.114 * b_
+        mx_ = np.maximum(np.maximum(r_, g_), b_)
+        mn_ = np.minimum(np.minimum(r_, g_), b_)
+        chr_ = mx_ - mn_
+        m_ = (lum_ > 0.58) & (chr_ < 0.17) & ((r_ - b_) < 0.16)
+        for c_ in paints:
+            m_ |= ((r_ - c_[0]) ** 2 + (g_ - c_[1]) ** 2 + (b_ - c_[2]) ** 2) < 0.07
+        pale_mask[y0:y0 + 512] = m_
+        dark_mask[y0:y0 + 512] = (lum_ < 0.52) & (chr_ < 0.32)
+    bad_mask = pale_mask | dark_mask
+
+    def texel_xy(uv):
+        ix = min(w_im - 1, max(0, int((uv.x % 1.0) * w_im)))
+        iy = min(h_im - 1, max(0, int((uv.y % 1.0) * h_im)))
+        return ix, iy
+
+    def texel(uv):
+        ix, iy = texel_xy(uv)
+        return float(px[iy, ix, 0]), float(px[iy, ix, 1]), float(px[iy, ix, 2])
+
+    def is_pale(uv):
+        ix, iy = texel_xy(uv)
+        return bool(pale_mask[iy, ix])
+
+    def is_dark(uv):
+        ix, iy = texel_xy(uv)
+        return bool(dark_mask[iy, ix])
+
+    def is_bad(uv):
+        ix, iy = texel_xy(uv)
+        return bool(bad_mask[iy, ix])
+
+    sk_ref = None
+    if skin_rgb is not None and len(skin_rgb) >= 3:
+        sk_ref = tuple(float(skin_rgb[i]) for i in range(3))
+
+    def rgb_dist(a, b):
+        return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
+
+    def is_skin_rgb(c):
+        r, g, b = c
+        lum = 0.299 * r + 0.587 * g + 0.114 * b
+        ch = max(r, g, b) - min(r, g, b)
+        if not (0.42 <= lum <= 0.93 and ch >= 0.10 and (r - b) >= 0.10):
+            return False
+        if sk_ref is not None and rgb_dist(c, sk_ref) > 0.42:
+            return False
+        return True
+
+    def atlas_skin_uv(uv0, max_px: int = 200):
+        """Nearest non-paint texel around uv0 in the atlas (wrapped), preferring skin."""
+        ix0, iy0 = texel_xy(uv0)
+        if not bad_mask[iy0, ix0]:
+            return Vector(uv0)
+        first_hit = None
+        for rr in range(2, max_px + 1, 2):
+            xs_lr = np.arange(-rr, rr + 1)
+            ys_tb = np.arange(-rr + 1, rr)
+            x_all = np.concatenate([xs_lr, xs_lr, np.full(len(ys_tb), -rr),
+                                    np.full(len(ys_tb), rr)])
+            y_all = np.concatenate([np.full(len(xs_lr), -rr),
+                                    np.full(len(xs_lr), rr), ys_tb, ys_tb])
+            xw = (ix0 + x_all) % w_im
+            yw = (iy0 + y_all) % h_im
+            ok = ~bad_mask[yw, xw]
+            if ok.any():
+                d2 = x_all * x_all + y_all * y_all
+                idx = np.nonzero(ok)[0]
+                order = idx[np.argsort(d2[idx])]
+                for k in order[:24]:
+                    xx = int(xw[k])
+                    yy = int(yw[k])
+                    nu = Vector(((xx + 0.5) / float(w_im), (yy + 0.5) / float(h_im)))
+                    c = (float(px[yy, xx, 0]), float(px[yy, xx, 1]), float(px[yy, xx, 2]))
+                    if is_skin_rgb(c):
+                        return nu
+                    if first_hit is None:
+                        first_hit = nu
+                if first_hit is not None and rr >= 64:
+                    return first_hit
+        return first_hit
+
+    def boundary_toward(uv0, uv1):
+        """First non-paint point marching from painted uv0 toward clean uv1."""
+        lo, hi = 0.0, 1.0
+        for _ in range(8):
+            mid = 0.5 * (lo + hi)
+            if is_bad(uv0 + (uv1 - uv0) * mid):
+                lo = mid
+            else:
+                hi = mid
+        return uv0 + (uv1 - uv0) * hi
+
+    # Clean skin UV pool from the surrounding faces (borrowed to re-skin corrupted faces).
+    skin_pool: List[Tuple[Vector, Vector, Tuple[float, float, float]]] = []
+    v_good_uv: Dict[bmesh.types.BMVert, List[Tuple[Vector, Vector]]] = {}
+    pool_faces = set(clean_faces or ())
+    for v in rim_verts:
+        if v.is_valid:
+            for f in v.link_faces:
+                if f.is_valid:
+                    pool_faces.add(f)
+    for f in pool_faces:
+        if f in sleeve_faces:
+            continue
+        for lp in f.loops:
+            uv = lp[uv_layer].uv
+            if is_bad(uv):
+                continue
+            c = texel(uv)
+            if is_skin_rgb(c):
+                pos = mw @ lp.vert.co
+                skin_pool.append((pos, uv.copy(), c))
+                v_good_uv.setdefault(lp.vert, []).append((uv.copy(), pos))
+
+    def pick_skin_uv(center):
+        if not skin_pool:
+            return None
+        near = sorted(skin_pool, key=lambda t: (t[0] - center).length_squared)[:48]
+        if sk_ref is not None:
+            best = min(near, key=lambda t: rgb_dist(t[2], sk_ref))
+        else:
+            best = near[0]
+        return best[1]
+
+    def nearest_nonpale_uv(uv0, max_px: int = 64):
+        """Nearest texel around uv0 that is not pale sclera/iris paint (lash or skin)."""
+        ix0, iy0 = texel_xy(uv0)
+        if not pale_mask[iy0, ix0]:
+            return Vector(uv0)
+        for rr in range(1, max_px + 1, 2):
+            xs_lr = np.arange(-rr, rr + 1)
+            ys_tb = np.arange(-rr + 1, rr)
+            x_all = np.concatenate([xs_lr, xs_lr, np.full(len(ys_tb), -rr),
+                                    np.full(len(ys_tb), rr)])
+            y_all = np.concatenate([np.full(len(xs_lr), -rr),
+                                    np.full(len(xs_lr), rr), ys_tb, ys_tb])
+            xw = (ix0 + x_all) % w_im
+            yw = (iy0 + y_all) % h_im
+            ok = ~pale_mask[yw, xw]
+            if ok.any():
+                idx = np.nonzero(ok)[0]
+                d2 = x_all * x_all + y_all * y_all
+                k = idx[np.argmin(d2[idx])]
+                xx = int(xw[k]); yy = int(yw[k])
+                return Vector(((xx + 0.5) / float(w_im), (yy + 0.5) / float(h_im)))
+        return None
+
+    def repair_face(f, bad_loops):
+        # 3.2.7f: preserve the model's painted lash / skin texture around the carved eye.
+        # Only corners sampling pale sclera/iris paint are moved; each collapses onto the
+        # average UV of the SAME face's remaining (lash/skin) corners, so the face keeps
+        # sampling its own local texture region (no atlas jump, no flat pooled skin-tone
+        # patch, no black/skin interleaving at the lash line). A face whose every corner is
+        # pale paint slides to the nearest non-pale texel around its own UV.
+        bad_set = set(bad_loops)
+        good_loops = [lp for lp in f.loops
+                      if lp not in bad_set and not is_pale(lp[uv_layer].uv)]
+        if good_loops:
+            g_uv = sum((lp[uv_layer].uv for lp in good_loops), Vector((0.0, 0.0))) / len(good_loops)
+            for lp in bad_loops:
+                lp[uv_layer].uv = g_uv.copy()
+            return len(bad_loops)
+        uv0 = sum((lp[uv_layer].uv for lp in bad_loops), Vector((0.0, 0.0))) / len(bad_loops)
+        nu = nearest_nonpale_uv(uv0)
+        if nu is None:
+            return 0
+        for lp in f.loops:
+            lp[uv_layer].uv = nu.copy()
+        return len(f.loops)
+
+    fixed = 0
+    checked_faces = set()
+    for v in rim_verts:
+        if not v.is_valid:
+            continue
+        for f in v.link_faces:
+            if f in checked_faces or f in sleeve_faces or not f.is_valid:
+                continue
+            checked_faces.add(f)
+            bad = [lp for lp in f.loops if is_pale(lp[uv_layer].uv)]
+            if bad:
+                fixed += repair_face(f, bad)
+
+    if clean_faces:
+        f_lo, f_hi = depth_band if depth_band else (None, None)
+        for f in clean_faces:
+            if not f.is_valid or f in sleeve_faces:
+                continue
+            c = mw @ f.calc_center_median()
+            if f_lo is not None:
+                cf = c.y * forward_sign
+                if cf < f_lo - 0.35 * rad or cf > f_hi + 0.35 * rad:
+                    continue
+            in_medial = False
+            if medial_canthus is not None and rad > 0.0:
+                in_medial = (math.hypot(c.x - medial_canthus[0],
+                                        c.z - medial_canthus[1]) <= 0.48 * rad)
+            bad = [lp for lp in f.loops if is_pale(lp[uv_layer].uv)]
+            if bad:
+                fixed += repair_face(f, bad)
+
+    rim_entries: List[Tuple[bmesh.types.BMVert, Vector, Vector, Tuple[float, float, float]]] = []
+    for v in rim_verts:
+        if not v.is_valid:
+            continue
+        for lp in v.link_loops:
+            if lp.face in sleeve_faces:
+                continue
+            uv = lp[uv_layer].uv
+            if is_bad(uv):
+                continue
+            c = texel(uv)
+            if is_skin_rgb(c):
+                rim_entries.append((v, mw @ v.co, uv.copy(), c))
+                break
+    if not rim_entries:
+        # No skin-like rim loop (rim sits entirely on eye paint): fall back to any non-pale loop.
+        for v in rim_verts:
+            if not v.is_valid:
+                continue
+            for lp in v.link_loops:
+                if lp.face in sleeve_faces:
+                    continue
+                uv = lp[uv_layer].uv
+                if not is_pale(uv):
+                    rim_entries.append((v, mw @ v.co, uv.copy(), texel(uv)))
+                    break
+    if not rim_entries:
+        return fixed
+    good = [(wc, uv, c) for _, wc, uv, c in rim_entries]
+
+    # Whole-atlas skin fallback only when the rim itself is painted (mascots): a flat
+    # sleeve colour taken from rim eye paint would keep the eye tint.
+    use_atlas_skin = False
+    if sk_ref is not None:
+        cols = [c for _, _, c in good]
+        if paints:
+            near_paint = sum(1 for c in cols if min(rgb_dist(c, p_) for p_ in paints) < 0.16)
+            if near_paint > 0.4 * len(cols):
+                use_atlas_skin = True
+        if not use_atlas_skin:
+            dskin = sorted(rgb_dist(c, sk_ref) for c in cols)
+            if dskin[len(dskin) // 2] > 0.30:
+                use_atlas_skin = True
+    if use_atlas_skin:
+        target = np.array([min(1.0, sk_ref[i] * 1.03) for i in range(3)], dtype=np.float32)
+        best_d2 = None
+        best_xy = None
+        for y0 in range(0, h_im, 512):
+            sl = px[y0:y0 + 512, :, :3].astype(np.float32)
+            d2 = ((sl - target[None, None, :]) ** 2).sum(axis=2)
+            k = int(np.argmin(d2))
+            dmin = float(d2.flat[k])
+            if best_d2 is None or dmin < best_d2:
+                yy, xx = divmod(k, w_im)
+                best_d2 = dmin
+                best_xy = (xx, y0 + yy)
+        socket_uv = (Vector(((best_xy[0] + 0.5) / float(w_im),
+                             (best_xy[1] + 0.5) / float(h_im)))
+                     if best_xy is not None else good[0][1].copy())
+    else:
+        # The socket sleeve and its back cap use one shadowed lid-margin colour: stretched
+        # rim texels would otherwise show as stripes in the canthi when the eye looks
+        # sideways. Prefer a pinkish lid-margin / caruncle texel over dark lash paint.
+        lums = []
+        for _, uv, (r, g, b) in good:
+            lums.append((0.299 * r + 0.587 * g + 0.114 * b, uv, r, g))
+        lums.sort(key=lambda t: t[0])
+        socket_uv = lums[int(0.30 * (len(lums) - 1))][1]
+        pinks = [(r - g, uv) for lum, uv, r, g in lums if 0.30 <= lum <= 0.80]
+        if pinks:
+            socket_uv = max(pinks, key=lambda t: t[0])[1]
+
+    for f in sleeve_faces:
+        if not f.is_valid:
+            continue
+        # Every corner of a sleeve face uses the same UV (interpolating between distant
+        # atlas positions would smear unrelated texture). Faces touching the rim sample
+        # the repaired lid UV nearest to them, keeping the local skin/lash colour.
+        chosen = None
+        if not use_atlas_skin:
+            c = mw @ f.calc_center_median()
+            cand = [(wc, uv) for v, wc, uv, _ in rim_entries if v in f.verts]
+            if cand:
+                chosen = min(cand, key=lambda t: (t[0] - c).length_squared)[1]
+        if chosen is None:
+            chosen = socket_uv
+        for lp in f.loops:
+            lp[uv_layer].uv = chosen.copy()
+            fixed += 1
+    return fixed
+
+
 def _carve_socket_behind_protruding_eye(
     bm: bmesh.types.BMesh,
     mw,
@@ -392,6 +1649,8 @@ def _carve_socket_behind_protruding_eye(
     face_cx: float = 0.0,
     face_head_w: float = 0.14,
     face_mouth_z: Optional[float] = None,
+    tex_pack=None,
+    skin_rgb: Optional[List[float]] = None,
 ) -> Tuple[int, List[bmesh.types.BMVert], List[List[bmesh.types.BMVert]], Optional[Dict[str, float]]]:
     """For separate protruding eyeball spheres sitting in a sealed/closed head cup (e.g. Nailong mascot):
     deletes ONLY the hidden head faces buried inside the eyeball sphere, extrudes a 3-ring tucked
@@ -474,6 +1733,29 @@ def _carve_socket_behind_protruding_eye(
             if outer_uvs:
                 outer_uvs.sort()
                 clean_skin_uv = outer_uvs[len(outer_uvs) // 2]
+
+    # Validate the sampled skin UV: cartoon atlases often place unrelated dark/eye paint at
+    # candidate UVs (e.g. Nailong's eye ring), which would turn the eyelid shell black.
+    # When the texel deviates strongly from the measured skin colour, search the atlas for
+    # the closest skin texel instead.
+    if clean_skin_uv is not None and tex_pack is not None and skin_rgb is not None and len(skin_rgb) >= 3:
+        import numpy as np
+        px, w_im, h_im = tex_pack
+        sr, sg, sb = float(skin_rgb[0]), float(skin_rgb[1]), float(skin_rgb[2])
+
+        def _texel_at(u_t: float, v_t: float):
+            ix_t = min(w_im - 1, max(0, int((u_t % 1.0) * w_im)))
+            iy_t = min(h_im - 1, max(0, int((v_t % 1.0) * h_im)))
+            return float(px[iy_t, ix_t, 0]), float(px[iy_t, ix_t, 1]), float(px[iy_t, ix_t, 2])
+
+        r_t, g_t, b_t = _texel_at(clean_skin_uv[0], clean_skin_uv[1])
+        if (r_t - sr) ** 2 + (g_t - sg) ** 2 + (b_t - sb) ** 2 > 0.20:
+            target = np.array([min(1.0, sr * 1.03), min(1.0, sg * 1.03), min(1.0, sb * 1.03)],
+                              dtype=np.float32)
+            flat = px[..., :3].astype(np.float32).reshape(-1, 3)
+            k = int(np.argmin(((flat - target[None, :]) ** 2).sum(axis=1)))
+            iy_k, ix_k = divmod(k, w_im)
+            clean_skin_uv = ((ix_k + 0.5) / float(w_im), (iy_k + 0.5) / float(h_im))
 
     # Extrude 1 clean recessed watertight socket back wall (blinking for protruding-sphere mascot
     # eyes is driven by Pixar-style rigid rotating spherical eyelid shells `AI_Eyelid_L/R` with
@@ -1277,6 +2559,11 @@ def repair_eyes_and_generate_eyeballs(
     from .tongue_shape import choose_lash_policy
     lash_policy=choose_lash_policy(plan.get("eyelash_mode","AUTO"),
         plan.get("feature_descriptions",{}).get("general",""))
+    # 3.2.0: painted realistic eyes keep their painted lash line on the lids; replacing it
+    # with procedural ribbons (or deleting nearby bang strands as "lash shells") is opt-in.
+    if (plan.get("eyelash_mode","AUTO")=="AUTO" and
+            all(analysis["eyes"][s_]["mode"]=="painted_sealed" for s_ in ("L","R"))):
+        lash_policy="preserve_source"
     analysis["eyelash_policy"]=lash_policy
     preserve_lashes=lash_policy=="preserve_source"
     main_mesh["afp_eyelash_policy"]=lash_policy
@@ -1301,6 +2588,7 @@ def repair_eyes_and_generate_eyeballs(
     carved_skin_uv: Dict[str, Optional[Tuple[float, float]]] = {}
     opened_rim_verts: Dict[str, List[bmesh.types.BMVert]] = {}
     inner_socket_verts: Dict[str, List[bmesh.types.BMVert]] = {}
+    painted_eye_tex: Dict[str, Dict[str, Any]] = {}
 
     for side in ("L", "R"):
         einfo = analysis["eyes"][side]
@@ -1333,6 +2621,8 @@ def repair_eyes_and_generate_eyeballs(
             # below by `_open_buried_eye_socket_cup` so their real sculpted eyelids blink naturally!
             if not has_open_lid and not has_recessed_lid:
                 hb = analysis.get("head_bounds", {})
+                if "_albedo" not in stats:
+                    stats["_albedo"] = _load_main_albedo_pixels(main_mesh)
                 cdf, rim_vs, skin_uv, carved_ap = _carve_socket_behind_protruding_eye(
                     bm,
                     mw,
@@ -1342,6 +2632,8 @@ def repair_eyes_and_generate_eyeballs(
                     face_cx=float(hb.get("center_x", 0.0)),
                     face_head_w=float(hb.get("head_width", 0.14)),
                     face_mouth_z=float(analysis.get("mouth", {}).get("mouth_z", ctr.z - rad)),
+                    tex_pack=stats.get("_albedo"),
+                    skin_rgb=analysis.get("appearance", {}).get("skin_srgb"),
                 )
                 stats["deleted_faces"] += cdf
                 if rim_vs:
@@ -1350,6 +2642,49 @@ def repair_eyes_and_generate_eyeballs(
                 carved_skin_uv[side] = skin_uv
                 if carved_ap:
                     einfo["eyelid_aperture"] = carved_ap
+        elif mode == "painted_sealed" and einfo.get("painted_aperture"):
+            rad = float(einfo["radius"])
+            if analysis.get("style_class") == "realistic":
+                # Realistic sealed eye: cut along the painted lid contour, no ellipse guess.
+                if "_albedo" not in stats:
+                    stats["_albedo"] = _load_main_albedo_pixels(main_mesh)
+                paint = []
+                ap_info = einfo["painted_aperture"]
+                ir_rgb = (ap_info.get("iris") or {}).get("rgb")
+                if ir_rgb:
+                    paint.append(list(ir_rgb))
+                if ap_info.get("sclera_rgb"):
+                    paint.append(list(ap_info["sclera_rgb"]))
+                try:
+                    bake_tex = _bake_eye_paint_texture(
+                        bm, mw, ctr, rad, forward_sign,
+                        ap_info.get("cut_contour") or ap_info["contour"],
+                        stats.get("_albedo"),
+                    )
+                    if bake_tex is not None:
+                        painted_eye_tex[side] = bake_tex
+                except Exception as exc:
+                    print("[面灵] painted eye texture projection skipped:", exc)
+                df, rim_p, sleeve_p = _carve_painted_eye_aperture(
+                    bm, mw, ctr, rad, forward_sign,
+                    ap_info.get("cut_contour") or ap_info["contour"],
+                    tex_pack=stats["_albedo"], paint_colors=paint,
+                    skin_rgb=analysis.get("appearance", {}).get("skin_srgb"))
+                stats["deleted_faces"] += df
+                if rim_p:
+                    opened_rim_verts[side] = rim_p
+                    einfo["has_open_eyelid_loop"] = True
+                if sleeve_p:
+                    inner_socket_verts[side] = sleeve_p
+                stats.setdefault("painted_apertures", []).append(side)
+            else:
+                # Stylized painted-only eyes (no eye geometry, texture-drawn iris on sealed
+                # skin): preserve the model's original painted eyes untouched. Carving a socket
+                # destroys the painted design and needs a globe that rarely matches the drawn
+                # aperture (mascots like 奶蛙). The eyeball part is kept for ARKit rig
+                # completeness, shrunk & recessed so it can never show through the face.
+                einfo["painted_preserved"] = True
+                stats.setdefault("painted_preserved", []).append(side)
         else:
             df = _carve_sealed_eye_socket(bm, mw, ctr, rad, forward_sign)
             stats["deleted_faces"] += df
@@ -1361,6 +2696,7 @@ def repair_eyes_and_generate_eyeballs(
     # sleek symmetric procedural `AI_Eyelash_L/R` ribbons that never sink into the eyelid on blink!).
     removed_lashes = ({"L":0,"R":0} if preserve_lashes else
         _remove_messy_3d_eyelash_shells(bm, mw, eye_specs, forward_sign, cx_head))
+    stats.pop("_albedo", None)
     stats["eyelash_policy"]=lash_policy
     for side in ("L", "R"):
         cnt = int(removed_lashes.get(side, 0))
@@ -1462,6 +2798,29 @@ def repair_eyes_and_generate_eyeballs(
                                 if lum > 0.78 and chroma < 0.11:
                                     lp[uv_layer_clean].uv = clean_lid_uv
 
+    # 3.2.8: drop zero-area sliver faces left around the dense lid rim / canthus folds.
+    # These degenerate triangles are invisible but make Faceit's bone-heat auto weighting
+    # fail ("failed to find solution for one or more bones") on the subdivided eyelid mesh.
+    if eye_specs:
+        area_tol = 1e-7 * min(float(er) * float(er) for _ec, er in eye_specs.values())
+        deg_faces = []
+        for f in bm.faces:
+            if not f.is_valid or len(f.verts) < 3:
+                deg_faces.append(f)
+                continue
+            c = mw @ f.calc_center_median()
+            if any(math.hypot(c.x - float(ec.x), c.z - float(ec.z)) <= 3.2 * float(er)
+                   for ec, er in eye_specs.values()):
+                if f.calc_area() < area_tol:
+                    deg_faces.append(f)
+        if deg_faces:
+            bmesh.ops.delete(bm, geom=deg_faces, context="FACES")
+            for e in [e for e in bm.edges if e.is_valid and not e.link_faces]:
+                bm.edges.remove(e)
+            for v in [v for v in bm.verts if v.is_valid and not v.link_faces]:
+                bm.verts.remove(v)
+            stats["removed_degenerate_faces"] = len(deg_faces)
+
     bm.verts.index_update()
     rim_indices: Dict[str, List[int]] = {}
     for side in ("L", "R"):
@@ -1522,7 +2881,7 @@ def repair_eyes_and_generate_eyeballs(
     if use_per_side_y:
         for side_t, cur_y_ref in (("L", "L"), ("R", "R")):
             ap_s = analysis["eyes"][side_t].get("eyelid_aperture")
-            if analysis["eyes"][side_t].get("has_open_eyelid_loop") and ap_s:
+            if analysis["eyes"][side_t].get("has_open_eyelid_loop") and ap_s and analysis["eyes"][side_t].get("mode") != "painted_sealed":
                 cy_v = y_l if side_t == "L" else y_r
                 front_pole_fwd = (cy_v + forward_sign * (avg_rad * 1.03)) * forward_sign
                 overhang = front_pole_fwd - (float(ap_s["y_front"]) * forward_sign)
@@ -1537,6 +2896,7 @@ def repair_eyes_and_generate_eyeballs(
             analysis["eyes"][s].get("eyelid_aperture")
             for s in ("L", "R")
             if analysis["eyes"][s].get("has_open_eyelid_loop") and analysis["eyes"][s].get("eyelid_aperture")
+            and analysis["eyes"][s].get("mode") != "painted_sealed"
         ]
         if open_aps:
             ap_y_front = sum(float(ap["y_front"]) for ap in open_aps) / len(open_aps)
@@ -1572,10 +2932,22 @@ def repair_eyes_and_generate_eyeballs(
     gaze_l = _compute_gaze_dir("L", ctr_l_clean)
     gaze_r = _compute_gaze_dir("R", ctr_r_clean)
 
+    # Preserved painted-only eyes keep their original painted iris on the sealed skin. Their
+    # placeholder eyeball parts are shrunk and pushed back so they can never pierce the face.
+    preserved_sides = set(stats.get("painted_preserved", []))
+    eye_ctr_final = {"L": ctr_l_clean, "R": ctr_r_clean}
+    eye_rad_final = {"L": avg_rad, "R": avg_rad}
+    for side_p in preserved_sides:
+        eye_rad_final[side_p] = 0.42 * avg_rad
+        eye_ctr_final[side_p] = (
+            eye_ctr_final[side_p]
+            - Vector((0.0, forward_sign, 0.0)) * (0.62 * avg_rad)
+        )
+
     eye_l_obj = create_eyeball_object(
         name="AI_Eye_L",
-        center=ctr_l_clean,
-        radius=avg_rad,
+        center=eye_ctr_final["L"],
+        radius=eye_rad_final["L"],
         forward_sign=forward_sign,
         iris_diameter_ratio=iris_ratio,
         material=eye_material,
@@ -1584,8 +2956,8 @@ def repair_eyes_and_generate_eyeballs(
     )
     eye_r_obj = create_eyeball_object(
         name="AI_Eye_R",
-        center=ctr_r_clean,
-        radius=avg_rad,
+        center=eye_ctr_final["R"],
+        radius=eye_rad_final["R"],
         forward_sign=forward_sign,
         iris_diameter_ratio=iris_ratio,
         material=eye_material,
@@ -1597,6 +2969,14 @@ def repair_eyes_and_generate_eyeballs(
     _set_mianling_vgroup(eye_r_obj, "mianling_right_eyeball")
     _add_body_head_rigging(eye_l_obj, main_mesh, arm_obj, head_bone)
     _add_body_head_rigging(eye_r_obj, main_mesh, arm_obj, head_bone)
+    for side_tex, e_obj in (("L", eye_l_obj), ("R", eye_r_obj)):
+        if side_tex in painted_eye_tex:
+            try:
+                if _apply_eye_paint_material(e_obj, painted_eye_tex[side_tex], side_tex, eye_material=eye_material):
+                    analysis["eyes"][side_tex]["painted_texture_projected"] = True
+                    stats.setdefault("painted_texture_sides", []).append(side_tex)
+            except Exception as exc:
+                print("[面灵] painted eye material skipped:", exc)
 
     # For protruding-sphere closed-socket mascot eyes (e.g. Nailong), create Pixar-style rigid
     # rotating spherical eyelid shells (`AI_Eyelid_L/R`) centered at exact eyeball centers!

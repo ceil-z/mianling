@@ -15,6 +15,7 @@ Bridges AI Face Prep's repaired character meshes directly into Faceit v2.3+:
 from __future__ import annotations
 
 import importlib
+import json
 import math
 import numpy as np
 
@@ -545,6 +546,119 @@ def _ensure_tongue_bone_weights(
                 vgs[bn].add([v.index], val / w_sum, "REPLACE")
 
 
+def _sanitize_face_bone_weights(
+    mianling_rig: bpy.types.Object,
+    main_mesh: bpy.types.Object,
+    analysis: Dict[str, Any],
+) -> Dict[str, Any]:
+    """3.2.7: restrict MianLingRig face-bone weights to their anatomical support region.
+
+    Faceit Smart Bind heat weights can leak badly on dense realistic heads (e.g. Meshy): forehead /
+    temple / brow bones picked up the back of the skull, cheeks and mouth, so browDown / noseSneer /
+    eye keys dragged those regions and tore the face while the mouth was open. Every face-bone
+    family is multiplied by a smooth anatomical mask derived from the analyzed landmarks; weights
+    outside the mask are removed and the remaining deform bones take over after armature
+    normalization (Blender's armature modifier normalizes per vertex).
+    """
+    mw = main_mesh.matrix_world.copy()
+    hb = analysis["head_bounds"]
+    lm = analysis.get("landmarks_summary") or {}
+    mi = analysis.get("mouth") or {}
+    cx = float(hb["center_x"]); hh = float(hb["head_height"]); hw = float(hb["head_width"])
+    fs = float(analysis.get("forward_sign", -1.0))
+    ymid = 0.5 * (float(hb["y_min"]) + float(hb["y_max"]))
+    eyes = analysis.get("eyes") or {}
+    eye_c: Dict[str, Vector] = {}
+    eye_r: Dict[str, float] = {}
+    for side in ("L", "R"):
+        ei = eyes.get(side) or {}
+        c = ei.get("center") or lm.get("eye_center_" + side)
+        if c is None:
+            continue
+        eye_c[side] = Vector(tuple(float(x) for x in c[:3]))
+        eye_r[side] = max(1e-4, float(ei.get("radius") or 0.06 * hh))
+    if not eye_c:
+        return {"applied": False}
+    ez = sum(c.z for c in eye_c.values()) / len(eye_c)
+    er = sum(eye_r.values()) / len(eye_r)
+    eye_sep = float(lm.get("eye_separation") or (2.0 * sum(abs(c.x - cx) for c in eye_c.values()) / len(eye_c)))
+    fe = sum((c.y - ymid) * fs for c in eye_c.values()) / len(eye_c)
+    mz = float(mi.get("mouth_z") or (float(hb["z_chin"]) + 0.25 * hh))
+    eg = max(ez - mz, 1e-4)
+
+    def rise(a: float, b: float, x: float) -> float:
+        t = max(0.0, min(1.0, (x - a) / max(b - a, 1e-9)))
+        return t * t * (3.0 - 2.0 * t)
+
+    def fall(a: float, b: float, x: float) -> float:
+        return 1.0 - rise(a, b, x)
+
+    def family(name: str) -> str:
+        core = name.lower().replace("def-", "").replace("def_", "")
+        if core.startswith(("mch", "org", "wgt")):
+            return ""
+        if "lid" in core or "eye" in core or "lash" in core:
+            return "lid"
+        if "brow" in core or "forehead" in core or "forhead" in core or "temple" in core:
+            return "brow"
+        if "nose" in core:
+            return "nose"
+        if "cheek" in core:
+            return "cheek"
+        return ""
+
+    bones = set(b.name for b in mianling_rig.data.bones)
+    vgs = {g.index: g for g in main_mesh.vertex_groups if g.name in bones and family(g.name)}
+    if not vgs:
+        return {"applied": False}
+    fam_of = {gi: family(g.name) for gi, g in vgs.items()}
+    ops: List[Tuple[int, int, float, bool]] = []
+    for v in main_mesh.data.vertices:
+        if not v.groups:
+            continue
+        p = mw @ v.co
+        rel = (p.y - ymid) * fs - fe
+        dx = abs(p.x - cx)
+        dz = p.z
+        for g in v.groups:
+            fam = fam_of.get(g.group)
+            if fam is None or g.weight <= 1e-6:
+                continue
+            if fam == "brow":
+                m = rise(ez - 1.35 * er, ez - 0.85 * er, dz) * rise(-1.25 * er, -0.35 * er, rel) * fall(0.50 * hw, 0.62 * hw, dx)
+            elif fam == "lid":
+                m = 0.0
+                for side, c in eye_c.items():
+                    r = eye_r[side]
+                    d = (p - c).length
+                    m = max(m, fall(1.7 * r, 2.6 * r, d))
+                m *= rise(-1.0 * er, -0.2 * er, rel)
+            elif fam == "nose":
+                m = (fall(0.38 * eye_sep, 0.52 * eye_sep, dx)
+                     * rise(mz - 0.55 * eg, mz - 0.15 * eg, dz)
+                     * fall(ez + 0.10 * eg, ez + 0.35 * eg, dz)
+                     * rise(-1.0 * er, -0.2 * er, rel))
+            else:  # cheek
+                m = (fall(0.54 * hw, 0.66 * hw, dx)
+                     * rise(mz - 0.60 * eg, mz - 0.20 * eg, dz)
+                     * fall(ez + 0.10 * eg, ez + 0.35 * eg, dz)
+                     * rise(-1.2 * er, -0.3 * er, rel))
+            if m >= 0.995:
+                continue
+            if m <= 0.02:
+                ops.append((g.group, v.index, 0.0, True))
+            else:
+                ops.append((g.group, v.index, g.weight * m, False))
+    for gi, vi, w, remove in ops:
+        vg = vgs[gi]
+        if remove:
+            vg.remove([vi])
+        else:
+            vg.add([vi], w, "REPLACE")
+    print("[面灵] face bone weight hygiene: adjusted %d group weights" % len(ops), flush=True)
+    return {"applied": True, "adjusted": len(ops)}
+
+
 def _apply_temporary_lip_bind_parting(main_mesh: bpy.types.Object) -> Optional[List[Vector]]:
     """Temporarily open lips using `ai_lip_bind_offset` attribute right before Faceit Smart Bind
     so Bone Heat Weighting separates upper & lower lips with 0% cross-bleed, returning saved neutral
@@ -1003,6 +1117,18 @@ def _refine_eyelid_blink_shapekeys(
             # while the rigid spherical shell rotates smoothly over the eyeball from t=0.0 -> 1.0!
             for vi in range(len(basis_w)):
                 if (basis_w[vi] - e_ctr).length < 1.95 * e_rad:
+                    blink_kb.data[vi].co = basis.data[vi].co
+            continue
+
+        # Painted-only eyes keep their original painted iris/lids on the sealed skin, so a baked
+        # skin blink has no correct geometry to move and only tears the painted eye corners.
+        # Keep that whole region rigid (painted eyes stay clean through every blink weight).
+        if analysis["eyes"][side].get("painted_preserved"):
+            ap_c = Vector(analysis["eyes"][side]["center"])
+            ap_r = float(analysis["eyes"][side]["radius"])
+            for vi in range(len(basis_w)):
+                p0 = basis_w[vi]
+                if (p0 - ap_c).length <= 2.6 * ap_r and (p0.y - ap_c.y) * forward_sign > -0.6 * ap_r:
                     blink_kb.data[vi].co = basis.data[vi].co
             continue
 
@@ -2079,6 +2205,83 @@ def _protect_hair_and_brows_shapekeys(
 
             kb.data[vi].co = mw_inv @ p_new
 
+    # 5. 3.2.7: relax the displacement field of brow / nose / wide-eye keys over the skin mesh.
+    # Carved eye sockets (and the lid bones weighting their rims) split the periorbital skin into
+    # islands that the raw bake moves by very different amounts; the seam then tears open on
+    # browDown / noseSneer while the mouth is open (Meshy f112). A short Laplacian relaxation of the
+    # displacement vectors keeps the field continuous across the eye rim without moving static skin.
+    smooth_specs = (
+        ("browInnerUp", 10), ("browOuterUpLeft", 10), ("browOuterUpRight", 10),
+        ("browDownLeft", 10), ("browDownRight", 10),
+        ("noseSneerLeft", 10), ("noseSneerRight", 10),
+        ("eyeWideLeft", 6), ("eyeWideRight", 6),
+        ("eyeSquintLeft", 6), ("eyeSquintRight", 6),
+    )
+    # 5b. 3.2.7: brow / nose keys must not drag the eye aperture itself (the carved eye rim and
+    # the painted lash corner then shear against the fixed eyelid shells - Meshy browDown). Attenuate
+    # their displacement inside each eye aperture before the relaxation; the upper lid (rel.z high)
+    # still follows the brow partially so the expression stays natural.
+    brow_keys_fade = {"browInnerUp", "browOuterUpLeft", "browOuterUpRight",
+                      "browDownLeft", "browDownRight", "noseSneerLeft", "noseSneerRight"}
+
+    def _ss(a: float, b: float, x: float) -> float:
+        t = max(0.0, min(1.0, (x - a) / max(b - a, 1e-9)))
+        return t * t * (3.0 - 2.0 * t)
+
+    for sk_nm in brow_keys_fade:
+        kb = sk.key_blocks.get(sk_nm)
+        if kb is None:
+            continue
+        for vi in range(n_verts):
+            if vi in hair_vids:
+                continue
+            p0 = basis_w[vi]
+            d_w = (mw @ kb.data[vi].co) - p0
+            if d_w.length_squared < 1e-14:
+                continue
+            fac = 1.0
+            for side_e in ("L", "R"):
+                ec_e, er_e = eye_specs[side_e]
+                rel = p0 - ec_e
+                if (rel.y * forward_sign) > -0.15 * er_e:
+                    r_len = rel.length
+                    fade_rad = _ss(0.95 * er_e, 1.80 * er_e, r_len)
+                    allow_up = _ss(0.25 * er_e, 1.00 * er_e, rel.z)
+                    m_eye = max(fade_rad, allow_up)
+                    # 3.2.7b: the lower lid / canthus never follows brow keys; without this the
+                    # inner-lower lid skin (painted lash line) gets dragged 2-3 mm and smears its
+                    # eyelash texture (Meshy browDown eye-corner blemish).
+                    below = 1.0 - _ss(0.10 * er_e, 0.55 * er_e, rel.z)
+                    if below > 1e-4:
+                        m_low = max(0.04, _ss(1.35 * er_e, 2.45 * er_e, r_len))
+                        m_eye = m_eye * (1.0 - below) + min(m_eye, m_low) * below
+                    fac = min(fac, m_eye)
+            if fac < 0.999:
+                kb.data[vi].co = mw_inv @ (p0 + d_w * max(0.08, fac))
+
+    for sk_nm, n_iter in smooth_specs:
+        kb = sk.key_blocks.get(sk_nm)
+        if kb is None:
+            continue
+        disp = {vi: (mw @ kb.data[vi].co) - basis_w[vi] for vi in range(n_verts)}
+        active: List[int] = []
+        for vi in range(n_verts):
+            if vi in hair_vids:
+                continue
+            if disp[vi].length_squared > 1e-14 or any(disp[nb].length_squared > 1e-14 for nb in adj[vi]):
+                active.append(vi)
+        for _ in range(n_iter):
+            nxt: Dict[int, Vector] = {}
+            for vi in active:
+                nbs = adj[vi]
+                if not nbs:
+                    continue
+                avg = sum((disp[nb] for nb in nbs), Vector()) / len(nbs)
+                nxt[vi] = disp[vi].lerp(avg, 0.55)
+            disp.update(nxt)
+        for vi in active:
+            kb.data[vi].co = mw_inv @ (basis_w[vi] + disp[vi])
+
 
 def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str, Any]) -> None:
     """Universal anatomical anti-clip corridor solver for baked `AI_Tongue` (`jawOpen` & `tongueOut`).
@@ -2136,7 +2339,12 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
             p for p in lt_basis_pts
             if abs(p.x - cx) < 0.34 * mouth_w and (p.y * forward_sign) >= lt_max_fwd - max(0.006, 0.14 * mouth_w)
         ]
-        lt_bite_z_rest = max(p.z for p in front_incisors) if front_incisors else max(p.z for p in lt_basis_pts)
+        # Bite height is measured on the CENTRAL incisors only: the 0.34*mouth_w band also
+        # reaches the canines, whose tips sit ~1 cm higher than the front teeth once the jaw
+        # rotates open, and using them as the tongue ceiling leaves the tongue covering the
+        # lower incisors.
+        center_rest = [p for p in front_incisors if abs(p.x - cx) < 0.16 * mouth_w]
+        lt_bite_z_rest = max(p.z for p in (center_rest or front_incisors)) if front_incisors else max(p.z for p in lt_basis_pts)
         lt_front_rest = lt_max_fwd
         lt_back_rest = min(p.y * forward_sign for p in front_incisors) if front_incisors else (lt_max_fwd - 0.004)
         lt_front_jaw = lt_front_rest
@@ -2151,7 +2359,8 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
             ]
             if lt_j_front:
                 lt_j_lingual_fwd = min(p.y * forward_sign for p in lt_j_front)
-                lt_bite_z_jaw = max(p.z for p in lt_j_front)
+                lt_j_center = [p for p in lt_j_front if abs(p.x - cx) < 0.16 * mouth_w]
+                lt_bite_z_jaw = max(p.z for p in (lt_j_center or lt_j_front))
             else:
                 lt_bite_z_jaw = max(p.z for p in lt_jaw_pts)
     lt_front_fwd = 0.5 * (lt_front_rest + lt_front_jaw)
@@ -2210,11 +2419,11 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
     tg_jaw_w = [p.copy() for p in basis_w]
     if tg_jaw_kb is not None:
         tg_jaw_w = [tg_mw @ tg_jaw_kb.data[i].co for i in range(len(tg_jaw_kb.data))]
+        tg_fwds_b = [p.y * forward_sign for p in basis_w]
+        y_r_b, y_t_b = min(tg_fwds_b), max(tg_fwds_b)
+        span_b = max(y_t_b - y_r_b, 1e-4)
         if lt_j_lingual_fwd is not None and not main_mesh.get("afp_jaw_corrected"):
             lt_drop_z = lt_bite_z_jaw - lt_bite_z_rest  # negative when jaw opens
-            tg_fwds_b = [p.y * forward_sign for p in basis_w]
-            y_r_b, y_t_b = min(tg_fwds_b), max(tg_fwds_b)
-            span_b = max(y_t_b - y_r_b, 1e-4)
             front_tg_dzs = [
                 tg_jaw_w[i].z - basis_w[i].z
                 for i in range(len(basis_w))
@@ -2226,6 +2435,25 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
                 for i, p in enumerate(tg_jaw_w):
                     u_b = max(0.0, min(1.0, (tg_fwds_b[i] - y_r_b) / span_b))
                     tg_jaw_w[i] = Vector((p.x, p.y, p.z + extra_drop * (0.35 + 0.65 * u_b)))
+                    tg_jaw_kb.data[i].co = tg_mw_inv @ tg_jaw_w[i]
+        if lt_j_lingual_fwd is not None:
+            # 3.2.7 universal tongue grounding: on the measured-jaw path the rigid rotation around
+            # the high hinge lifts the tongue's back root above mouth_z (it filled the open mouth
+            # and hid the upper incisors). Drop the crown to the lower incisor bite level at jawOpen,
+            # dropping the back more than the front tip so the tongue lies on the mouth floor.
+            top_limit = lt_bite_z_jaw - max(0.0010, 0.030 * mouth_w)
+            dz0 = 0.0
+            for i, p in enumerate(tg_jaw_w):
+                u_b = max(0.0, min(1.0, (tg_fwds_b[i] - y_r_b) / span_b))
+                f_i = 0.55 + 0.45 * (1.0 - u_b)
+                cand = (top_limit - p.z) / f_i
+                if cand < dz0:
+                    dz0 = cand
+            if dz0 < -0.0005:
+                for i, p in enumerate(tg_jaw_w):
+                    u_b = max(0.0, min(1.0, (tg_fwds_b[i] - y_r_b) / span_b))
+                    f_i = 0.55 + 0.45 * (1.0 - u_b)
+                    tg_jaw_w[i] = Vector((p.x, p.y, p.z + dz0 * f_i))
                     tg_jaw_kb.data[i].co = tg_mw_inv @ tg_jaw_w[i]
 
             # Guard AI_Tongue [jawOpen] against clipping the lingual back face of AI_Lower_Teeth
@@ -2818,10 +3046,21 @@ def _restore_measured_jaw(main_mesh, parts, scene):
     old_upper=float(np.max(np.linalg.norm(old[upper]-p[upper],axis=1)))
     # Keep a good existing Faceit bake on human/cartoon models; repair only failed or unstable motion.
     # Flattened-cavity / deficient jaw motion needs a common rotation for all oral assets.
-    correction=bool(main_mesh.get("afp_collapsed_fan")) or old_gain<.085*h or old_upper>.045*h
+    required=bool(main_mesh.get("afp_collapsed_fan")) or old_gain<.085*h or old_upper>.045*h
+    q=rotate_jaw(p,pivot,angle,weights)
+    gain=lip_gap(q,upper,lower,cx)-gap0
+    # 3.2.3: bone-heat weights tear fused realistic lips (folded/over-stretched triangles on
+    # the lower lip). Compare deformation damage of the baked key with the measured rotation.
+    from .jaw_geometry import deformation_damage
+    tri=[list(pg.vertices) for pg in main_mesh.data.polygons]
+    region=np.flatnonzero((weights>0.01)|(side!=0))
+    dmg_old=deformation_damage(p,old,tri,region); dmg_new=deformation_damage(p,q,tri,region)
+    torn=(dmg_old["flipped"]>max(2,2*dmg_new["flipped"]) or
+          (dmg_old["max_stretch"]>3.0 and dmg_old["max_stretch"]>1.5*dmg_new["max_stretch"]))
+    prefer=bool(main_mesh.get("afp_prefer_measured_jaw"))
+    main_mesh["afp_jaw_damage"]=json.dumps({"baked":dmg_old,"measured":dmg_new,"torn":bool(torn)})
+    correction=required or ((torn or prefer) and gain>=.065*h)
     if correction:
-        q=rotate_jaw(p,pivot,angle,weights)
-        gain=lip_gap(q,upper,lower,cx)-gap0
         if gain<.065*h:raise RuntimeError("jawOpen 几何开口验证未通过。")
         if jaw.relative_key!=basis:jaw.relative_key=basis
         jaw.vertex_group=""; jaw.mute=False
@@ -2833,7 +3072,11 @@ def _restore_measured_jaw(main_mesh, parts, scene):
             ref=sk.reference_key; kb=sk.key_blocks.get("jawOpen") or obj.shape_key_add(name="jawOpen",from_mix=False)
             kb.relative_key=ref;kb.vertex_group="";kb.mute=False
             xyz=read_world(obj,ref)
-            write_world(obj,kb,xyz if obj.name=="AI_Upper_Teeth" else rotate_jaw(xyz,pivot,angle))
+            # The lower dental arch follows 75 % of the measured jaw rotation: the lip shell
+            # rotates the full angle, so the incisal edges clear the lower lip mucosa when
+            # the mouth opens instead of staying hidden behind the inner lip edge.
+            low_angle = angle if obj.name == "AI_Tongue" else angle * 0.75
+            write_world(obj,kb,xyz if obj.name=="AI_Upper_Teeth" else rotate_jaw(xyz,pivot,low_angle))
             # ARKit mouthClose is a lip expression, not a second rigid jaw rotation.
             close=sk.key_blocks.get("mouthClose")
             if close is not None:write_world(obj,close,xyz)
@@ -2914,6 +3157,161 @@ def _validate_native_jaw_input(context, main_mesh, parts):
         for kb,val in stored:kb.value=val
         if body:body.data.pose_position=pose
         context.view_layer.update()
+
+
+def apply_spherical_blink(main_mesh, analysis: Dict[str, Any], masks: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """3.2.3: replace the baked eyeBlink keys of painted realistic eyes with a spherical blink.
+
+    Lids rotate over the generated globe, upper and lower margins meet with a slight overlap,
+    the painted lash band moves rigidly (no smeared lash texture) and the quadratic
+    ai_blink_arc_* corrective carries the half-blink rotation so lids never cut the globe.
+    Faceit's own blink motion is kept outside the eyelid zone (smooth blend).
+    3.2.8: the procedural motion is masked by the detected hair / painted-brow regions and
+    a soft eyebrow-floor fade so blinking never drags the painted eyebrows downward.
+    """
+    from .eyelid_blink import spherical_blink
+    from .eye_shapes import fit_sphere_center
+    keys = main_mesh.data.shape_keys
+    if keys is None:
+        return {}
+    forward_sign = float(analysis.get("forward_sign", -1.0))
+    if masks is None:
+        masks = detect_hair_and_brow_masks(main_mesh, analysis)
+    hair_vids: Set[int] = set(masks.get("hair_vids", set()))
+    shell_map = masks.get("brow_shell_vids", {}) or {}
+    painted_map = masks.get("painted_brow_vids", {}) or {}
+    all_brow_vids: Set[int] = set(shell_map.get("L", set())) | set(shell_map.get("R", set()))
+    all_brow_vids |= set(masks.get("all_brow_shell_vids", set()) or set())
+    all_brow_vids |= set(painted_map.get("L", set())) | set(painted_map.get("R", set()))
+    hard_freeze_ids = np.array(sorted(hair_vids | all_brow_vids), dtype=np.int64)
+    brows_info = masks.get("brows", {}) or {}
+    floor_map = masks.get("brow_floor_pts", {}) or {}
+    M = np.array([list(r) for r in main_mesh.matrix_world], dtype=np.float64)
+    Minv = np.linalg.inv(M)
+    n = len(main_mesh.data.vertices)
+    buf = np.zeros(n * 3, dtype=np.float32)
+
+    def read(kb):
+        kb.data.foreach_get("co", buf)
+        loc = buf.reshape(-1, 3).astype(np.float64)
+        return loc @ M[:3, :3].T + M[:3, 3]
+
+    def write(kb, world):
+        kb.data.foreach_set("co", (world @ Minv[:3, :3].T + Minv[:3, 3]).astype(np.float32).ravel())
+
+    ref = keys.reference_key
+    basis = read(ref)
+    report: Dict[str, Any] = {}
+    for side, sk_name, eye_name in (("L", "eyeBlinkLeft", "AI_Eye_L"), ("R", "eyeBlinkRight", "AI_Eye_R")):
+        info = (analysis.get("eyes") or {}).get(side) or {}
+        ap = info.get("painted_aperture") or {}
+        kb = keys.key_blocks.get(sk_name)
+        eye = bpy.data.objects.get(eye_name)
+        if info.get("mode") != "painted_sealed" or not ap.get("contour") or kb is None or eye is None:
+            continue
+        if info.get("painted_preserved"):
+            # Painted-only eyes keep their texture-drawn iris; a synthetic globe blink would
+            # tear the untouched painted corners, so leave the (already neutralized) key alone.
+            continue
+        ev = np.array([list(eye.matrix_world @ v.co) for v in eye.data.vertices], dtype=np.float64)
+        if len(ev) < 8:
+            continue
+        c, r = fit_sphere_center(ev)
+        rmax = float(np.max(np.linalg.norm(ev - c, axis=1)))
+        closed, half, support, binfo = spherical_blink(basis, c, r, forward_sign, ap["contour"],
+                                                       clearance_radius=1.05 * rmax)
+        # 3.2.8: protect hair and painted/3D eyebrows from the procedural lid rotation.
+        keep = np.ones(n, dtype=np.float64)
+        if len(hard_freeze_ids):
+            keep[hard_freeze_ids] = 0.0
+        b_info = brows_info.get(side, {}) or {}
+        brow_z_min = float(b_info.get("z_min", c[2] + 1.15 * r))
+        margin = max(0.0012, 0.055 * r) if b_info.get("detected") else max(0.0012, 0.045 * r)
+        fade_band = max(0.0018, 0.14 * r)
+        fpts = sorted(floor_map.get(side, []) or [])
+        fxs = np.array([float(p[0]) for p in fpts], dtype=np.float64)
+        fzs = np.array([float(p[1]) for p in fpts], dtype=np.float64)
+        if len(fxs) >= 2:
+            z_floor = np.interp(basis[:, 0], fxs, fzs)
+        else:
+            z_floor = np.full(n, brow_z_min, dtype=np.float64)
+        cut_z = np.minimum(brow_z_min - margin, z_floor - margin)
+        keep_floor = np.clip((cut_z - basis[:, 2]) / fade_band, 0.0, 1.0) ** 1.4
+        side_sgn = 1.0 if side == "L" else -1.0
+        near_eye = ((basis[:, 0] - c[0]) * side_sgn > -1.2 * r) & (np.linalg.norm(basis - c, axis=1) < 3.4 * r)
+        keep = np.where(near_eye, np.minimum(keep, keep_floor), keep)
+        sup = (support * keep)[:, None]
+        old = read(kb)
+        final = basis + sup * (closed - basis) + (1.0 - sup) * (old - basis)
+        if len(hard_freeze_ids):
+            final[hard_freeze_ids] = basis[hard_freeze_ids]
+        write(kb, final)
+        arc_name = f"ai_blink_arc_{side}"
+        arc = keys.key_blocks.get(arc_name)
+        created = arc is None
+        if created:
+            arc = main_mesh.shape_key_add(name=arc_name, from_mix=False)
+            write(arc, basis)
+        old_arc = read(arc)
+        lin_mid = 0.5 * (basis + final)
+        arc_new = basis + sup * (half - lin_mid) + (1.0 - sup) * (old_arc - basis)
+        if len(hard_freeze_ids):
+            arc_new[hard_freeze_ids] = basis[hard_freeze_ids]
+        write(arc, arc_new)
+        if created:
+            _add_shapekey_simple_driver(keys, f'key_blocks["{arc_name}"].value', main_mesh, sk_name,
+                                        "4.0 * max(0.0, min(1.0, v)) * (1.0 - max(0.0, min(1.0, v)))")
+        report[side] = {"moved": int(binfo["moved"]), "max_travel_mm": round(1000 * binfo["max_travel"], 2)}
+    main_mesh.data.update()
+    return report
+
+
+def sanitize_eyeball_shape_keys(analysis: Dict[str, Any]) -> Dict[str, Any]:
+    """3.2.2: make every baked eyeball shape key rigid (rotation about the globe centre only).
+
+    Gaze keys of the eye's own side keep their baked rotation when it is sane; every other
+    key (other eye's gaze, blink, squint, wide, brow, jaw ...) leaves the eyeball at rest.
+    Prevents eyeballs from drifting out of the sockets during the demo / mocap.
+    """
+    import numpy as np
+    from .eye_shapes import sanitize_eyeball_keys
+    forward_sign = float(analysis.get("forward_sign", -1.0))
+    result: Dict[str, Any] = {}
+    for side, name in (("L", "AI_Eye_L"), ("R", "AI_Eye_R")):
+        obj = bpy.data.objects.get(name)
+        if obj is None or obj.type != "MESH" or obj.data.shape_keys is None:
+            continue
+        kbs = obj.data.shape_keys.key_blocks
+        ref = obj.data.shape_keys.reference_key
+        n = len(obj.data.vertices)
+        if n == 0 or ref is None:
+            continue
+        M = np.array([list(r) for r in obj.matrix_world], dtype=np.float64)
+        Minv = np.linalg.inv(M)
+
+        def to_world(local):
+            return local @ M[:3, :3].T + M[:3, 3]
+
+        def to_local(world):
+            return world @ Minv[:3, :3].T + Minv[:3, 3]
+
+        buf = np.zeros(n * 3, dtype=np.float32)
+        ref.data.foreach_get("co", buf)
+        basis_w = to_world(buf.reshape(-1, 3).astype(np.float64))
+        keys_w = {}
+        for kb in kbs:
+            if kb == ref or kb.name.startswith("ai_"):
+                continue
+            kb.data.foreach_get("co", buf)
+            keys_w[kb.name] = to_world(buf.reshape(-1, 3).astype(np.float64))
+        if not keys_w:
+            continue
+        fixed, report = sanitize_eyeball_keys(basis_w, keys_w, side, forward_sign)
+        for kname, world in fixed.items():
+            kbs[kname].data.foreach_set("co", to_local(world).astype(np.float32).ravel())
+        obj.data.update()
+        result[side] = report
+    return result
 
 
 def run_mianling_rig_bind_and_bake(context, main_mesh, analysis,
@@ -3000,6 +3398,10 @@ def _run_mianling_rig_bind_and_bake(
     # Guarantee smooth tongue weights even in headless/background runs where weight_from_bones skips
     if not main_mesh.get("afp_no_tongue"):
         _ensure_tongue_bone_weights(mianling_rig, parts, float(analysis["forward_sign"]))
+    try:
+        _sanitize_face_bone_weights(mianling_rig, main_mesh, analysis)
+    except Exception as exc:  # never lose a finished bind over the hygiene pass
+        print("[面灵] face bone weight hygiene skipped:", exc)
 
     # Step 4: Load ARKit 52 Expressions onto MianLingRig
     res_exp = bpy.ops.mianling.append_action_to_mianling_rig(
@@ -3033,18 +3435,43 @@ def _run_mianling_rig_bind_and_bake(
             keep_mianling_rig_active=keep_mianling_rig_active,
             bake_duplicate_option="OVERWRITE",
         )
-        # In --background headless runs context.area may be None, which makes Faceit's
-        # init_retargeting UI redraw fail unless we override with an existing screen area!
-        if context.area is None and context.screen and len(context.screen.areas) > 0:
-            area = next((a for a in context.screen.areas if a.type == "VIEW_3D"), context.screen.areas[0])
-            with context.temp_override(area=area):
+        # 面灵修复（2026-12-14）：烘焙期间把身体骨架切到 REST 并暂停其动画。
+        # Faceit 在每个表情自带的帧号上求值，而身体动画（例如 glTF 的 Running）
+        # 也在同一时间线上；否则跑步姿态差会被烘焙进 ARKit 形态键（眨眼键拉丝）。
+        body_arm, _, _ = find_body_armature(main_mesh)
+        _body_state = None
+        if body_arm is not None:
+            _ad = body_arm.animation_data
+            _body_state = (body_arm, body_arm.data.pose_position,
+                           _ad.action if _ad else None,
+                           [(t, t.mute) for t in _ad.nla_tracks] if _ad else [])
+            body_arm.data.pose_position = "REST"
+            if _ad:
+                _ad.action = None
+                for t in _ad.nla_tracks:
+                    t.mute = True
+        try:
+            # In --background headless runs context.area may be None, which makes Faceit's
+            # init_retargeting UI redraw fail unless we override with an existing screen area!
+            if context.area is None and context.screen and len(context.screen.areas) > 0:
+                area = next((a for a in context.screen.areas if a.type == "VIEW_3D"), context.screen.areas[0])
+                with context.temp_override(area=area):
+                    res_bake = bpy.ops.mianling.generate_shapekeys("EXEC_DEFAULT", **bake_kwargs)
+            else:
+                if context.area is None:
+                    bake_kwargs["init_arkit_shape_list"] = False
                 res_bake = bpy.ops.mianling.generate_shapekeys("EXEC_DEFAULT", **bake_kwargs)
-        else:
-            if context.area is None:
-                bake_kwargs["init_arkit_shape_list"] = False
-            res_bake = bpy.ops.mianling.generate_shapekeys("EXEC_DEFAULT", **bake_kwargs)
-        if "FINISHED" not in res_bake:
-            raise RuntimeError(f"Faceit 烘焙 ARKit 形态键失败: {res_bake}")
+            if "FINISHED" not in res_bake:
+                raise RuntimeError(f"Faceit 烘焙 ARKit 形态键失败: {res_bake}")
+        finally:
+            if _body_state is not None:
+                _arm, _pp, _act, _tracks = _body_state
+                _arm.data.pose_position = _pp
+                _ad = _arm.animation_data
+                if _ad is not None:
+                    _ad.action = _act
+                    for _t, _m in _tracks:
+                        _t.mute = _m
 
         # Universal post-bake anatomical refinements:
         # 1. Detect hair/bangs & painted/3D eyebrow masks once for universal protection!
@@ -3063,6 +3490,14 @@ def _run_mianling_rig_bind_and_bake(
         if not main_mesh.get("afp_no_tongue"):
             _refine_tongue_out_shapekey(main_mesh, analysis)
         jaw_validation = _validate_native_jaw_input(context,main_mesh,parts)
+        try:
+            main_mesh["afp_eyeball_keys"] = json.dumps(sanitize_eyeball_shape_keys(analysis), ensure_ascii=False)[:4000]
+        except Exception as exc:  # never lose a finished bake over the safety pass
+            print("[面灵] eyeball shape key sanitize skipped:", exc)
+        try:
+            main_mesh["afp_spherical_blink"] = json.dumps(apply_spherical_blink(main_mesh, analysis, masks=masks), ensure_ascii=False)
+        except Exception as exc:
+            print("[面灵] spherical blink skipped:", exc)
 
         # Clean up temporary bind-only attribute now that weights & shape keys are baked
         tmp_attr = main_mesh.data.attributes.get("ai_lip_bind_offset")

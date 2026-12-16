@@ -217,6 +217,12 @@ def build_fallback_plan(
     is_stylized = bool(analysis.get("is_stylized_proportions", False))
     suggested_iris = analysis.get("eyes", {}).get("L", {}).get("suggested_iris_ratio")
     default_iris = _clamp(suggested_iris, 0.22, 0.73, 0.58 if is_stylized else 0.50)
+    # Raster measurement of the original eyeball texture (island eyes): the iris share of
+    # the visible eyeball is authoritative when it is larger than the eyelid-based guess.
+    sampled_iris_ratio = analysis.get("appearance", {}).get("sampled_iris_ratio")
+    if sampled_iris_ratio is not None:
+        base = _clamp(suggested_iris, 0.22, 0.73, 0.50)
+        default_iris = _clamp(max(base, float(sampled_iris_ratio)), 0.22, 0.73, base)
 
     # Respect authentic sampled iris color from the original model texture when available!
     sampled_iris = analysis.get("appearance", {}).get("sampled_iris_srgb")
@@ -233,6 +239,17 @@ def build_fallback_plan(
         palette["iris_collarette_rgb"] = [round(min(0.90, sr * 0.95 + 0.06), 4), round(min(0.90, sg * 0.95 + 0.05), 4), round(min(0.85, sb * 0.88 + 0.03), 4)]
         palette["limbal_ring_rgb"] = [round(max(0.03, sr * 0.25), 4), round(max(0.03, sg * 0.25), 4), round(max(0.03, sb * 0.25), 4)]
 
+    sampled_sclera = analysis.get("appearance", {}).get("sampled_sclera_srgb")
+    if isinstance(sampled_sclera, (list, tuple)) and len(sampled_sclera) >= 3:
+        # Mascots paint the sclera (pale green/cream); keep that instead of pure white
+        # so the generated eyeball does not read as a googly white ball.
+        palette["sclera_rgb"] = [round(_clamp(float(sampled_sclera[i]), 0.0, 1.0,
+                                               palette["sclera_rgb"][i]), 4) for i in range(3)]
+        pal_s = palette["sclera_rgb"]
+        palette["sclera_vein_rgb"] = [round(min(0.85, pal_s[0] * 0.66), 4),
+                                      round(min(0.55, pal_s[1] * 0.34), 4),
+                                      round(min(0.55, pal_s[2] * 0.34), 4)]
+
     sampled_pupil = analysis.get("appearance", {}).get("sampled_pupil_ratio")
     default_pupil = float(sampled_pupil) if sampled_pupil else (0.42 if is_stylized else 0.33)
     return {
@@ -242,7 +259,7 @@ def build_fallback_plan(
         "anatomy": {
             "eye_radius_scale": 1.0,
             "iris_diameter_ratio": round(default_iris, 3),
-            "pupil_ratio": round(max(0.24, min(0.54, default_pupil)), 3),
+            "pupil_ratio": round(max(0.24, min(0.58 if is_stylized else 0.54, default_pupil)), 3),
             "lip_parting_mm": 1.8,
             "jaw_arch_squareness": 0.35 if is_stylized else squareness,
             "teeth_width_scale": 0.88,
@@ -358,18 +375,24 @@ def validate_and_merge_plan(
     anat_raw = raw.get("anatomy") if isinstance(raw.get("anatomy"), dict) else {}
     anat = merged["anatomy"]
     anat["eye_radius_scale"] = round(_clamp(anat_raw.get("eye_radius_scale"), 0.92, 1.08, 1.0), 3)
-    if suggested_iris is not None:
+    sampled_iris_ratio = analysis.get("appearance", {}).get("sampled_iris_ratio")
+    if suggested_iris is not None or sampled_iris_ratio is not None:
         # When an exact LSQ sphere fit + eyelid aperture exists (e.g. giant Pixar eyeball),
         # keep iris_diameter_ratio locked tightly around the true geometric eyelid-to-sphere angle!
-        measured = _clamp(suggested_iris, 0.22, 0.62, 0.50)
+        # The original eyeball texture measurement can be larger: cartoon irises cover most
+        # of the visible eyeball.
+        hi_cap = 0.70 if is_stylized else 0.62
+        cand = max(float(suggested_iris or 0.0), float(sampled_iris_ratio or 0.0))
+        measured = _clamp(cand, 0.22, hi_cap, 0.50)
         lo_i = max(0.22, measured * 0.88)
-        hi_i = min(0.62, measured * 1.15)
+        hi_i = min(hi_cap, measured * 1.15)
         anat["iris_diameter_ratio"] = round(_clamp(anat_raw.get("iris_diameter_ratio"), lo_i, hi_i, measured), 3)
     elif is_stylized:
         anat["iris_diameter_ratio"] = round(_clamp(anat_raw.get("iris_diameter_ratio"), 0.48, 0.64, 0.56), 3)
     else:
         anat["iris_diameter_ratio"] = round(_clamp(anat_raw.get("iris_diameter_ratio"), 0.44, 0.58, 0.50), 3)
-    anat["pupil_ratio"] = round(_clamp(anat_raw.get("pupil_ratio"), 0.20, 0.52, anat["pupil_ratio"]), 3)
+    anat["pupil_ratio"] = round(_clamp(anat_raw.get("pupil_ratio"), 0.20,
+                                      0.58 if is_stylized else 0.52, anat["pupil_ratio"]), 3)
     anat["lip_parting_mm"] = round(_clamp(anat_raw.get("lip_parting_mm"), 1.0, 3.2, anat["lip_parting_mm"]), 2)
     anat["jaw_arch_squareness"] = round(_clamp(anat_raw.get("jaw_arch_squareness"), 0.20, 0.90, anat["jaw_arch_squareness"]), 3)
     anat["teeth_width_scale"] = round(_clamp(anat_raw.get("teeth_width_scale"), 0.72, 1.02, anat["teeth_width_scale"]), 3)
@@ -445,6 +468,62 @@ def _extract_json_from_text(text: str) -> Dict[str, Any]:
             return json.loads(m.group(0))
         raise
 
+
+
+def _describe_net_error(exc, proxies=None) -> str:
+    """Readable Chinese diagnosis for common Windows/network failures."""
+    text = str(getattr(exc, "reason", exc))
+    low = text.lower()
+    if "10061" in text or "refused" in low or "积极拒绝" in text:
+        hint = "目标拒绝连接"
+        if proxies:
+            hint += "：系统代理（%s）已设置但未运行或不可用；请启动代理软件、关闭系统代理，或在偏好设置里保持“自动”网络方式" % ", ".join(sorted(set(proxies.values())))[:120]
+        else:
+            hint += "：可能被防火墙/安全软件拦截 Blender 联网，或 API 地址/端口填写错误"
+        return hint
+    if "timed out" in low or "timeout" in low or "10060" in text:
+        return "连接超时：网络不通或需要代理访问该地址"
+    if "certificate" in low or "ssl" in low:
+        return "SSL 证书校验失败：系统时间不正确或被网络中间设备拦截"
+    if "getaddrinfo" in low or "11001" in text or "name or service" in low:
+        return "域名解析失败：请检查网络或 API Base URL"
+    return text
+
+
+def _open_url(req, timeout):
+    """urlopen with automatic fallback when the Windows system proxy is dead.
+
+    urllib uses the system proxy from the registry. A proxy entry left behind by a closed
+    proxy tool makes every request fail with WinError 10061 even though a direct connection
+    works. HTTP errors (401/402/429...) are real API answers and are re-raised unchanged.
+    Returns (response, route) where route is "system" or "direct".
+    """
+    try:
+        return urllib.request.urlopen(req, timeout=timeout), "system"
+    except urllib.error.HTTPError:
+        raise
+    except Exception as first:
+        proxies = {k: v for k, v in urllib.request.getproxies().items() if k in ("http", "https")}
+        if not proxies:
+            raise ConnectionError(_describe_net_error(first)) from first
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        # The proxy attempt rewrites req.host in place; send a fresh copy directly.
+        fresh = urllib.request.Request(req.full_url, data=req.data, headers=dict(req.headers),
+                                       method=req.get_method())
+        try:
+            return opener.open(fresh, timeout=timeout), "direct"
+        except urllib.error.HTTPError:
+            raise
+        except Exception as second:
+            raise ConnectionError(_describe_net_error(first, proxies) + "；直连也失败：" +
+                                  _describe_net_error(second)) from second
+
+
+def _http_error_text(e) -> str:
+    hints = {401: "API Key 无效或已被撤销，请到 DeepSeek 平台重新生成",
+             402: "账户余额不足", 404: "模型名称或 API 地址错误",
+             429: "请求过于频繁或额度受限", 500: "服务端错误，请稍后再试", 503: "服务繁忙，请稍后再试"}
+    return hints.get(getattr(e, "code", 0), "HTTP %s" % getattr(e, "code", "?"))
 
 def _blender_online_allowed() -> bool:
     """Honor Blender's global online access switch when running inside Blender."""
@@ -540,7 +619,8 @@ def request_ai_repair_plan(
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp, route = _open_url(req, timeout)
+        with resp:
             body = json.loads(resp.read().decode("utf-8"))
         content = body["choices"][0]["message"]["content"]
         parsed = _extract_json_from_text(content)
@@ -549,16 +629,16 @@ def request_ai_repair_plan(
         plan = validate_and_merge_plan(parsed, fallback, source=f"api:{model}", analysis=analysis)
         plan["features"] = merge_features(parsed.get("features"), fallback.get("features", {}), desc)
         plan = apply_explicit(plan, desc, offline=False)
-        return plan, f"DeepSeek AI ({model}) 诊断与贴图方案生成成功"
+        return plan, f"DeepSeek AI ({model}) 诊断与贴图方案生成成功" + ("（系统代理不可用，已自动直连）" if route == "direct" else "")
     except urllib.error.HTTPError as e:
         err_body = ""
         try:
             err_body = e.read().decode("utf-8", errors="ignore")[:180]
         except Exception:
             pass
-        return fallback, f"AI API 返回 HTTP {e.code}，已回退本地智能方案 ({err_body})"
+        return fallback, f"AI API 返回 {_http_error_text(e)}，已回退本地智能方案 ({err_body})"
     except Exception as e:
-        return fallback, f"AI API 连接失败 ({e})，已回退本地智能方案"
+        return fallback, f"AI API 连接失败（{_describe_net_error(e)}），已回退本地智能方案"
 
 
 def test_api_connection(
@@ -592,10 +672,14 @@ def test_api_connection(
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        resp, route = _open_url(req, timeout)
+        with resp:
             status = resp.status
             body = json.loads(resp.read().decode("utf-8"))
             used_model = body.get("model", model)
-            return True, f"连接成功 (HTTP {status}, model={used_model})"
+            note = "；系统代理不可用，已自动改用直连" if route == "direct" else ""
+            return True, f"连接成功 (HTTP {status}, model={used_model}){note}"
+    except urllib.error.HTTPError as e:
+        return False, f"连接失败: {_http_error_text(e)}"
     except Exception as e:
-        return False, f"连接失败: {e}"
+        return False, f"连接失败: {_describe_net_error(e)}"

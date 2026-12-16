@@ -4,7 +4,7 @@
 bl_info = {
     "name": "面灵 · AI 面部修复与动画",
     "author": "AI Modeling Studio; Fynn Braren (Faceit 原作者)",
-    "version": (3, 1, 4),
+    "version": (3, 2, 5),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > 面灵",
     "description": "使用 AI 与几何拓扑修复技术自动修复 Tripo 等 AI 建模人物的眼皮/眼球与嘴唇/口腔/舌头粘连，生成配套 PBR 贴图并一键完成内置面部绑定、形态键烘焙与测试动作",
@@ -71,6 +71,17 @@ if bpy is not None:
                 ("REBUILD","沿用睫毛重建","沿用3.1.3已检测的睫毛修复和深色生成材质"),
             ],
             default="AUTO",
+        )
+
+        model_style: EnumProperty(
+            name="模型类型",
+            items=[
+                ("AUTO","自动识别","按贴图眼裂/比例自动判断写实或卡通（推荐）"),
+                ("REALISTIC","写实真人","强制写实路线：真实眼球比例、不放大虹膜、人类牙齿"),
+                ("STYLIZED","卡通风格","强制卡通路线：大虹膜、圆润牙齿"),
+            ],
+            default="AUTO",
+            description="修改后请重新执行第1步诊断",
         )
 
         override_lip_parting: BoolProperty(

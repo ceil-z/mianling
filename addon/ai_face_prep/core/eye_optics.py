@@ -32,6 +32,13 @@ def prepare_eye_plan(plan, analysis):
     size=features.get("iris_size","default")
     offline=out.get("source")=="local_fallback"
     gain=(1.30 if stylized else 1.21) if offline else (1.25 if stylized else 1.16)
+    # 3.2.0: a realistic eye whose iris was measured from the painted texture already has
+    # the right anatomical size; enlarging it makes realistic faces look doll-like.
+    painted=all(((analysis.get("eyes") or {}).get(s_) or {}).get("mode")=="painted_sealed" for s_ in ("L","R"))
+    if painted and not stylized:
+        gain=1.0
+    elif analysis.get("style_class")=="realistic":
+        gain=min(gain,1.06)
     requested=old*gain
     if size=="large": requested=old*(1.40 if stylized else 1.32)
     elif size=="small": requested=old*.82

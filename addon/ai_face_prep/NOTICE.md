@@ -23,6 +23,14 @@ Faceit、ARKit、Audio2Face、Live Link Face 等标识分别属于其权利人�
 
 3.1.4：基于3.1.3增加舌形候选和原始睫毛保护。保留原许可及资源清单，未核实的资源再分发权利仍需核实。
 
+3.2.0：在 3.1.4 基础上新增写实真人适配（贴图投影检测、贴图眼裂开口、焊接判定、唇缘夹点拆分）。保留原许可、原署名与资源清单；资源再分发权利仍需核实。
+
+3.2.1：修复写实模型闭合唇缘在非流形嘴角处断开，改为手动拆分顶点面扇并附诊断信息；保留原许可、署名与资源清单。
+3.2.2：新增眼球形态键刚性校正、内唇贴图修正与失效系统代理自动直连，网络错误给出中文诊断；保留 Blender 全局在线访问设置检查。GPL 和原署名不变。
+3.2.3：新增写实贴图眼球面眨眼、眼角折叠清理与泪阜网面、下颌撕裂检测及实测下颌旋转回退。保留原许可、原署名与资源清单。
+3.2.4：眼球尺寸充满眼裂、眼睑包裹眼球、眼区局部细分与眼窝封底。保留原许可、原署名与资源清单。
+3.2.5：修复眼区细分孔洞、封闭眼角折叠清理后的小孔、改为单调下颌权重避免下唇翻折。保留原许可、原署名与资源清单。
+
 GitHub 发布候选：不包含原始 16 项绑定资源；源代码/翻译及嵌入数据的公开发布权仍需维护者确认。
 This candidate excludes the original 16 binding resources. Public distribution of the code, translation and embedded data remains subject to provenance review. No public release has been authorized by this packaging step.
 
