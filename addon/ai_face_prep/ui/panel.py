@@ -18,7 +18,7 @@ class AIFACEPREP_PT_MainPanel(bpy.types.Panel):
     def draw(self, context):
         layout = self.layout
         props = context.scene.ai_face_prep
-        layout.label(text="面灵 · 3.2.5 写实真人适配版", icon="INFO")
+        layout.label(text="面灵 · 3.2.11", icon="INFO")
         from ..mianling.core.mianling_data import missing_binding_resources
         missing_assets = missing_binding_resources(context)
         if missing_assets:
@@ -77,7 +77,17 @@ class AIFACEPREP_PT_MainPanel(bpy.types.Panel):
         if target and target.type == "MESH" and target.get("afp_mouth_repaired"):
             steps.operator("aifaceprep.inspect_oral_fragments", icon="VIEWZOOM")
         steps.operator("aifaceprep.setup_mianling", icon="ARMATURE_DATA")
+        if target and target.type == "MESH" and target.get("afp_mouth_repaired") and target.data.shape_keys:
+            steps.operator("aifaceprep.refine_bound_mouth", text="精修已绑定口部（微笑/闭嘴/吐舌，不重绑）", icon="SHAPEKEY_DATA")
         steps.operator("aifaceprep.create_demo_anim", icon="ACTION")
+
+        # Diagnostics & maintenance box
+        diag = layout.box()
+        diag.label(text="诊断与维护", icon="INFO")
+        diag.prop(props, "report_json_path")
+        diag.prop(props, "auto_export_report")
+        diag.operator("aifaceprep.export_diagnostics", text="导出诊断报告 JSON", icon="EXPORT")
+        diag.operator("aifaceprep.clean_weights_safe", text="安全清理权重（仅变形骨组）", icon="MODIFIER")
 
         # Zero-conflict Additive Head & Neck Mocap Control Box
         mocap_box = layout.box()

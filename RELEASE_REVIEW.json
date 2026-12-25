@@ -1,7 +1,7 @@
 {
-  "version": "3.2.5",
+  "version": "3.2.11",
   "public_distribution_review": "approved",
   "reviewed_by": "ceil-z",
-  "reviewed_on": "2026-12-16",
-  "notes": "Reviewed by ceil-z on 2026-12-16: publication of the resource-free 3.2.5 release approved. Code remains GPL-3.0-or-later (Faceit by Fynn Braren, AI Face Prep by AI Modeling Studio); 3.1.4 code/translation/embedded-data review record retained. Original 16 binding resources remain excluded from the repository and release ZIP."
+  "reviewed_on": "2026-12-26",
+  "notes": "Reviewed by ceil-z on 2026-12-26: publication of the resource-free 3.2.11 release approved. Code remains GPL-3.0-or-later (Faceit by Fynn Braren, AI Face Prep by AI Modeling Studio); 3.1.4 code/translation/embedded-data review record retained. Original 16 binding resources remain excluded from the repository and release ZIP. 3.2.11 adds multi-jaw tongue corridor and split arc correctives, smile fold self-check with idempotent chin cap, safe BONE_DEFORM weight cleanup / refine_bound_mouth / export_diagnostics operators, and colour-based offline palette selection; 108 pure-Python tests pass."
 }

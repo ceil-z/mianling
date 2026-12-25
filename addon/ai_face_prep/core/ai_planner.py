@@ -10,7 +10,7 @@ import re
 import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
-from .feature_controls import descriptions, scopes, merge_features, apply_explicit
+from .feature_controls import descriptions, scopes, merge_features, apply_explicit, detect_toothless_species
 
 
 DEFAULT_SYSTEM_PROMPT = """You are a senior 3D character rigger, facial anatomy specialist, and PBR lookdev artist for Blender + Faceit (ARKit 52 blendshapes).
@@ -63,11 +63,11 @@ Return STRICT JSON ONLY (no markdown fences) matching this exact schema:
 
 Rules:
 - All RGB values are sRGB floats in [0.0, 1.0]. Under studio lighting in Blender, bright sRGB floats wash out quickly: for brown/amber/hazel/dark irises use rich deeper sRGB values (e.g. warm chestnut-amber brown primary [0.38, 0.18, 0.06], secondary [0.58, 0.30, 0.10], dark espresso limbal ring [0.09, 0.04, 0.02], NEVER pale tan > 0.65).
-- For eyes, if `appearance.sampled_iris_srgb` / `sampled_iris_hex` is provided and the user did not request a different eye color, stay faithful to that sampled authentic iris hue (deepened slightly by 10-20% for studio lighting richness). Otherwise choose iconic character-accurate realistic iris colors (e.g. Thanos -> intense icy-blue/steel-blue iris).
+- For eyes, if `appearance.sampled_iris_srgb` / `sampled_iris_hex` is provided and the user did not request a different eye color, stay faithful to that sampled authentic iris hue (deepened slightly by 10-20% for studio lighting richness). Otherwise choose iconic character-accurate realistic iris colors (e.g. purple-skinned alien/warrior -> intense icy-blue/steel-blue iris).
 - For stylized/Pixar/cartoon/mascot characters (`is_stylized_proportions: true`), use expressive larger pupils (`pupil_ratio` around 0.40–0.52, respecting `sampled_pupil_ratio` if given) and clean rich irises.
 - Match gums, tongue, and oral cavity mucosa hue naturally to the character's skin_srgb (e.g., purple/alien/titan skin -> muted plum-rose gums and deep burgundy-plum mucosa; realistic human skin -> healthy pink-coral gums; green orc -> muted olive-plum gums).
 - Teeth should be realistic natural ivory/bone, slightly weathered for warriors/villains, NEVER neon white [1,1,1].
-- For eyes, choose iconic movie/character-accurate realistic iris colors with rich radial detail (e.g. Thanos -> intense piercing icy-blue/steel-blue iris with faint violet/gold fleck and dark slate limbal ring).
+- For eyes, choose iconic movie/character-accurate realistic iris colors with rich radial detail (e.g. purple-skinned alien/warrior -> intense piercing icy-blue/steel-blue iris with faint violet/gold fleck and dark slate limbal ring).
 - Keep `lip_parting_mm` between 1.2 and 2.8 so Faceit bone heat weighting separates upper and lower lips cleanly without distorting neutral expression.
 - `demo_sequence` should have 7 to 10 keyframes spanning frame 1 to 180 using valid ARKit shape key names (eyeBlinkLeft, eyeBlinkRight, eyeLookInLeft, eyeLookOutRight, eyeLookOutLeft, eyeLookInRight, eyeSquintLeft, eyeSquintRight, browDownLeft, browDownRight, browInnerUp, jawOpen, mouthSmileLeft, mouthSmileRight, mouthFrownLeft, mouthFrownRight, mouthFunnel, mouthPucker, noseSneerLeft, noseSneerRight, cheekSquintLeft, cheekSquintRight, tongueOut) and subtle `head_rot_deg` [pitch, roll, yaw] within [-12, 12] degrees.
 """
@@ -142,12 +142,14 @@ def build_fallback_plan(
     r, g, b = skin[0], skin[1], skin[2]
     prompt_low = (character_prompt or "").lower()
 
-    is_purple_titan = (b > g * 1.08 and r > g * 1.02) or any(
-        k in prompt_low for k in ("thanos", "灭霸", "titan", "紫皮肤", "紫色皮肤")
+    # 3.2.11: generic purple-skin rule (sampled RGB first, color descriptors second) instead of
+    # hard-coded character names; any purple/violet-skinned character gets the same palette.
+    is_purple_skin = (b > g * 1.08 and r > g * 1.02) or any(
+        k in prompt_low for k in ("purple", "violet", "紫皮肤", "紫色皮肤", "紫调", "紫色调")
     )
     is_green = g > r * 1.12 and g > b * 1.12
 
-    if is_purple_titan:
+    if is_purple_skin:
         palette = {
             "iris_primary_rgb": [0.16, 0.42, 0.72],
             "iris_secondary_rgb": [0.42, 0.68, 0.90],
@@ -168,7 +170,7 @@ def build_fallback_plan(
             "tongue_roughness": 0.26,
         }
         squareness = 0.72
-        summary = "检测到紫调宽颌角色（如灭霸风格），适配冰蓝写实虹膜、微旧象牙齿与梅紫调口腔粘膜。"
+        summary = "检测到紫调肤色（红蓝高于绿），适配冰蓝写实虹膜、微旧象牙色牙釉质与梅紫调口腔粘膜。"
     elif is_green:
         palette = {
             "iris_primary_rgb": [0.52, 0.36, 0.12],
@@ -229,7 +231,7 @@ def build_fallback_plan(
     if (
         isinstance(sampled_iris, (list, tuple))
         and len(sampled_iris) >= 3
-        and not is_purple_titan
+        and not is_purple_skin
         and not any(k in prompt_low for k in ("蓝", "blue", "紫", "purple", "红", "red"))
     ):
         sr, sg, sb = float(sampled_iris[0]), float(sampled_iris[1]), float(sampled_iris[2])
@@ -547,7 +549,11 @@ def request_ai_repair_plan(
     Returns (plan_dict, status_message). Never raises on network failure; falls back gracefully.
     """
     desc = descriptions(character_prompt, feature_descriptions)
-    fallback = apply_explicit(build_fallback_plan(analysis, desc["general"]), desc, offline=True)
+    _asset_names = analysis.get("asset_names") or []
+    _species_term = detect_toothless_species(character_prompt, *_asset_names)
+    auto_toothless = _species_term is not None
+    fallback = apply_explicit(build_fallback_plan(analysis, desc["general"]), desc, offline=True,
+                              auto_toothless=auto_toothless)
     if not use_api or not api_key.strip():
         return fallback, "已使用本地自适应方案（未启用云端 API）"
     if not _blender_online_allowed():
@@ -581,6 +587,7 @@ def request_ai_repair_plan(
         "appearance": analysis.get("appearance"),
         "issues_detected": analysis.get("issues_detected"),
         "user_character_description": character_prompt.strip() or "(未提供，请根据肤色与头部比例推断)",
+        "toothless_species_hint": _species_term,
     }
 
     system_prompt = DEFAULT_SYSTEM_PROMPT
@@ -628,7 +635,7 @@ def request_ai_repair_plan(
             raise ValueError("AI reply missing structured anatomy/palette")
         plan = validate_and_merge_plan(parsed, fallback, source=f"api:{model}", analysis=analysis)
         plan["features"] = merge_features(parsed.get("features"), fallback.get("features", {}), desc)
-        plan = apply_explicit(plan, desc, offline=False)
+        plan = apply_explicit(plan, desc, offline=False, auto_toothless=auto_toothless)
         return plan, f"DeepSeek AI ({model}) 诊断与贴图方案生成成功" + ("（系统代理不可用，已自动直连）" if route == "direct" else "")
     except urllib.error.HTTPError as e:
         err_body = ""

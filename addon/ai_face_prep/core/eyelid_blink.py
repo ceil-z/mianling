@@ -21,7 +21,7 @@ from typing import Dict, Sequence, Tuple
 
 import numpy as np
 
-REVISION = "3.2.8"
+REVISION = "3.2.11"
 
 
 def _smoothstep(e0, e1, x):

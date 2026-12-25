@@ -18,6 +18,8 @@ import numpy as np
 from mathutils import Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from .generic_face_rules import pick_lr_bone_pair
+
 
 def _v3(vec: Vector) -> List[float]:
     return [round(float(vec.x), 5), round(float(vec.y), 5), round(float(vec.z), 5)]
@@ -233,6 +235,18 @@ def _detect_armature_lr_and_front(arm_obj: Optional[bpy.types.Object]) -> Tuple[
                 left_pos = lp
                 right_pos = rp
                 break
+
+    # 3.2.9: generalized L/R pairing for rigs whose bones use ".l/.r"/"_l/_r"/"Left/Right"
+    # anywhere in the name without a fixed keyword (e.g. penguin "shoulder.l"/"shoulder.r",
+    # "hand.l"/"hand.r", Blender-style "arm.L"). Pair every mirrored base and use the pair
+    # with the widest horizontal separation (limbs/hands) to derive Left x Up = Front!
+    if left_pos is None or right_pos is None:
+        _pair = pick_lr_bone_pair(
+            (b.name, (amw @ b.head_local).x, (amw @ b.head_local).y) for b in bones
+        )
+        if _pair is not None and _pair[2] > 0.01:
+            left_pos = Vector((_pair[0][1], _pair[0][2], 0.0))
+            right_pos = Vector((_pair[1][1], _pair[1][2], 0.0))
 
     if left_pos is not None and right_pos is not None:
         left_vec = Vector((left_pos.x - right_pos.x, left_pos.y - right_pos.y, 0.0))
@@ -2313,8 +2327,28 @@ def analyze_face_mesh(
                 "painted_seam_curve": painted_seam["curve"] if painted_seam is not None else [],
             },
             "appearance": appearance_dict,
+            "asset_names": [],
             "issues_detected": [],
         }
+        _asset_names: List[str] = []
+
+        def _add_asset_name(nm: Optional[str]) -> None:
+            if nm and nm not in _asset_names and len(_asset_names) < 32:
+                _asset_names.append(str(nm))
+
+        _add_asset_name(mesh_obj.name)
+        _add_asset_name(mesh_obj.data.name if mesh_obj.data else None)
+        for _m in (mesh_obj.data.materials if mesh_obj.data else []):
+            if _m is None:
+                continue
+            _add_asset_name(_m.name)
+            if getattr(_m, "node_tree", None):
+                for _n in _m.node_tree.nodes:
+                    if _n.type == "TEX_IMAGE" and getattr(_n, "image", None):
+                        _add_asset_name(_n.image.name)
+        if arm_obj is not None:
+            _add_asset_name(arm_obj.name)
+        report["asset_names"] = _asset_names
 
         issues = report["issues_detected"]
         if align_info.get("aligned"):

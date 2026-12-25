@@ -622,6 +622,13 @@ class AIFACEPREP_OT_OneClickAll(bpy.types.Operator):
                 f"| 口部重建{mouth_res['stats']['extruded_cavity_faces']}面{mianling_msg}"
             )
             summary += _oral_status(mouth_res["stats"])
+            if props.auto_export_report:
+                try:
+                    from ..core.diagnostics import export_diagnostics_report
+                    rpath, _rep = export_diagnostics_report(context, mesh_obj, props.report_json_path)
+                    summary += f" | 诊断报告已导出：{rpath}"
+                except Exception as exc:
+                    summary += f" | 诊断报告导出失败：{exc}"
             props.status_message = summary
             self.report({"INFO"}, summary)
             return {"FINISHED"}
@@ -764,8 +771,112 @@ class AIFACEPREP_OT_InspectOralFragments(bpy.types.Operator):
             return {"CANCELLED"}
 
 
+class AIFACEPREP_OT_RefineBoundMouth(bpy.types.Operator):
+    bl_idname = "aifaceprep.refine_bound_mouth"
+    bl_label = "精修已绑定口部（微笑/闭嘴/吐舌，不重绑）"
+    bl_description = "在已烘焙的面灵主网格上，用保存的分析记录幂等重跑微笑防折、mouthClose 重建与多 jaw 舌走廊精修；不改拓扑、不重新绑定"
+    bl_options = {"REGISTER", "UNDO"}
+
+    do_smile: BoolProperty(name="微笑防折与限幅", default=True)
+    do_mouth_close: BoolProperty(name="重建 mouthClose（仅撕裂/未闭合时）", default=True)
+    do_tongue: BoolProperty(name="多 jaw 舌走廊与舌根落位", default=True)
+
+    def execute(self, context):
+        mesh_obj = _resolve_target_mesh(context)
+        if mesh_obj is None or mesh_obj.type != "MESH":
+            self.report({"ERROR"}, "请先选择人物主网格。")
+            return {"CANCELLED"}
+        from ..core.coexistence import is_external_faceit_object
+        if is_external_faceit_object(mesh_obj, context):
+            self.report({"ERROR"}, "此角色由原版 Faceit 或旧共享引擎管理，请使用未绑定的角色副本。")
+            return {"CANCELLED"}
+        from ..core.mianling_bridge import refine_bound_mouth
+        try:
+            res = refine_bound_mouth(context, mesh_obj, do_smile=bool(self.do_smile),
+                                     do_mouth_close=bool(self.do_mouth_close),
+                                     do_tongue=bool(self.do_tongue))
+        except Exception as e:
+            traceback.print_exc()
+            self.report({"ERROR"}, f"精修已绑定口部失败: {e}")
+            return {"CANCELLED"}
+        msg = res["message"]
+        context.scene.ai_face_prep.status_message = msg
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class AIFACEPREP_OT_CleanWeightsSafe(bpy.types.Operator):
+    bl_idname = "aifaceprep.clean_weights_safe"
+    bl_label = "面灵安全清理权重（仅变形骨）"
+    bl_description = "只对变形骨顶点组执行 clean(0.01)→limit_total(4)→normalize_all（BONE_DEFORM 模式），不触碰 mianling_main/DEF-* 等非骨骼组；必须在删除 MianLingRig 之后执行"
+    bl_options = {"REGISTER", "UNDO"}
+
+    purge_mianling_groups: BoolProperty(
+        name="同时清理残留面灵组",
+        description="删除不属于身体骨架的残留 DEF-* / mianling* 顶点组（锁定组跳过）",
+        default=False,
+    )
+
+    def execute(self, context):
+        mesh_obj = _resolve_target_mesh(context)
+        if mesh_obj is None or mesh_obj.type != "MESH":
+            self.report({"ERROR"}, "请先选择人物主网格。")
+            return {"CANCELLED"}
+        from ..core.coexistence import is_external_faceit_object
+        if is_external_faceit_object(mesh_obj, context):
+            self.report({"ERROR"}, "此角色由原版 Faceit 或旧共享引擎管理，请使用未绑定的角色副本。")
+            return {"CANCELLED"}
+        from ..core.weight_safety import clean_weights_safe
+        try:
+            rep = clean_weights_safe(context, mesh_obj, purge_mianling_groups=bool(self.purge_mianling_groups))
+        except Exception as e:
+            self.report({"ERROR"}, f"安全清理权重失败: {e}")
+            return {"CANCELLED"}
+        if not rep.get("applied"):
+            self.report({"WARNING"}, rep.get("reason", "未执行安全清理。"))
+            return {"CANCELLED"}
+        mesh_obj["afp_weight_clean_safe"] = json.dumps(rep, ensure_ascii=False)
+        b, a = rep["before"], rep["after"]
+        msg = (f"安全清理完成（仅 BONE_DEFORM）：变形骨组 {rep['deform_groups']} 个，"
+               f"权重修改 {rep['changed_weights']} 项，最大影响数 {b['max_influences']}→{a['max_influences']}，"
+               f"非骨骼组 {rep['nonbone_groups_after']} 个已保留（校验 {'通过' if rep['nonbone_preserved'] else '未通过'}）")
+        if rep.get("purged_groups"):
+            msg += f"，清理残留组 {len(rep['purged_groups'])} 个"
+        if rep.get("locked_skipped"):
+            msg += f"，跳过锁定组 {len(rep['locked_skipped'])} 个"
+        context.scene.ai_face_prep.status_message = msg
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
+class AIFACEPREP_OT_ExportDiagnostics(bpy.types.Operator):
+    bl_idname = "aifaceprep.export_diagnostics"
+    bl_label = "导出诊断报告 JSON"
+    bl_description = "把 Scene.ai_face_prep 的分析/方案/状态、主网格 afp_* 属性、面部部件形态键与驱动、骨架与面捕控制导出为 JSON 诊断报告"
+    bl_options = {"REGISTER"}
+
+    def execute(self, context):
+        mesh_obj = _resolve_target_mesh(context)
+        if mesh_obj is None or mesh_obj.type != "MESH":
+            self.report({"ERROR"}, "请先选择人物主网格。")
+            return {"CANCELLED"}
+        from ..core.diagnostics import export_diagnostics_report
+        try:
+            path, _report = export_diagnostics_report(context, mesh_obj)
+        except Exception as e:
+            self.report({"ERROR"}, f"导出诊断报告失败: {e}")
+            return {"CANCELLED"}
+        mesh_obj["afp_report_last"] = path
+        msg = f"诊断报告已导出：{path}"
+        self.report({"INFO"}, msg)
+        return {"FINISHED"}
+
+
 CLASSES = (
     AIFACEPREP_OT_InspectOralFragments,
+    AIFACEPREP_OT_RefineBoundMouth,
+    AIFACEPREP_OT_CleanWeightsSafe,
+    AIFACEPREP_OT_ExportDiagnostics,
     AIFACEPREP_OT_TestAPI,
     AIFACEPREP_OT_AnalyzeAndPlan,
     AIFACEPREP_OT_RepairEyes,

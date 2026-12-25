@@ -33,7 +33,17 @@ python tests/test_tongue_fallback.py
 ## 3.2.3
 `python tests/test_blink_and_jaw.py`：球面眨眼与 jawOpen 撕裂检测。
 
-## 3.2.4 / 3.2.5
-`tests/test_eye_shapes_and_network.py` 覆盖眼球刚性校正与失效代理直连；
-`tests/test_blink_and_jaw.py` 覆盖球面眨眼与下颌撕裂检测。3.2.4 眼睑包裹/眼区细分与 3.2.5 孔洞修复、
-单调下颌权重需用写实 GLB 原始副本在 Blender 中执行步骤 1–4 实机验收。
+## 3.2.9 / 3.2.10
+`python tests/test_generic_animal_support.py`（建议 `python -m pytest tests/test_generic_animal_support.py`）：通用骨名、宽嘴、眼睑铰链轴、无齿物种自动识别（14 项）。
+`python tests/test_release_network.py`：Blender 在线访问开关回归（3 项，无网络调用）。
+
+## 3.2.11 P2 工作流回归（纯 Python，需 NumPy）
+- `python tests/test_p2_refinements.py`（或 `python -m pytest tests/test_p2_refinements.py -q`，18 项）：舌多 jaw 走廊、
+  弧校正（低/高颌分段）、微笑折面度量与 Laplacian 平滑幂等、下巴幅度上限幂等、权重统计与残组名、诊断报告
+  读写与版本读取、离线紫肤色判定。
+- 全套纯 Python：`python -B -m pytest tests -q -p no:cacheprovider --ignore=tests/blender_smoke.py`（108 项），
+  或逐个 `python tests/test_*.py`（上游 `scripts/run_unit_tests.py` 风格）。
+- 实机（Blender 5.0 无头）：`blender -b --python tests/blender_smoke.py` 检查四个新算子注册；
+  `studio/blender/actor_process.py` → 绑定态探针验证 `afp_smile_guard` / `afp_tongue_corridor` / `afp_tongue_arc`、
+  `refine_bound_mouth` 幂等、绑定态 `clean_weights_safe` 拒绝；`actor_clean.py` 后验证 `clean_weights_safe`
+  清理变形骨组且非骨组（84 个）原样保留。

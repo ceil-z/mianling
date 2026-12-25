@@ -31,8 +31,12 @@ Faceit、ARKit、Audio2Face、Live Link Face 等标识分别属于其权利人�
 3.2.4：眼球尺寸充满眼裂、眼睑包裹眼球、眼区局部细分与眼窝封底。保留原许可、原署名与资源清单。
 3.2.5：修复眼区细分孔洞、封闭眼角折叠清理后的小孔、改为单调下颌权重避免下唇翻折。保留原许可、原署名与资源清单。
 
-GitHub 发布候选：不包含原始 16 项绑定资源；源代码/翻译及嵌入数据的公开发布权仍需维护者确认。
-This candidate excludes the original 16 binding resources. Public distribution of the code, translation and embedded data remains subject to provenance review. No public release has been authorized by this packaging step.
+3.2.6–3.2.10（本地 fork，2026-12-13～25）：通用动物支持、口部 mouthClose 精修、面部骨权重清理、烘焙前身体骨架 REST 中性化，并合并上游 v3.2.5 的在线访问门与 Blender 5.x 冒烟修正。保留原许可、原署名与资源清单；资源再分发权利仍待核实，仅本地测试使用。
+
+3.2.11（2026-12-26）：新增舌走廊多 jaw 包络与分段弧校正、微笑折面自检与幂等下巴保护、安全权重清理/精修已绑定口部/诊断报告导出三个算子、离线 palette 颜色泛化。保留原许可、原署名与资源清单；资源再分发权利仍待核实，仅本地测试使用。
+
+发布说明（3.2.11，2026-12-26 维护者 ceil-z 审查批准 resource-free 发布，见 RELEASE_REVIEW.json）：不包含原始 16 项绑定资源；源代码/翻译及嵌入数据的公开发布权按既有 3.1.4 审查记录延续。
+Release note (3.2.11, reviewed and approved by maintainer ceil-z on 2026-12-26, see RELEASE_REVIEW.json): the original 16 binding resources remain excluded from the repository and release ZIP; the prior 3.1.4 review record for code, translation and embedded data is retained.
 
 ## 手机面捕配套应用 / Mobile companion applications
 OpenFaceMocap v2.1.0-alpha2 的所提供 APK 内标注 MIT License，包名 `com.openfacemocap.app`。

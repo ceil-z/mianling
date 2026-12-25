@@ -394,7 +394,8 @@ class MIANLING_OT_JoinWithBodyArmature(bpy.types.Operator):
                 if def_face_grp:
                     obj.vertex_groups.remove(def_face_grp)
                 obj.vertex_groups.remove(def_face_inv_grp)
-                cleanup_vertex_groups(obj, context=context, limit=0.00001)
+                # 3.2.11: BONE_DEFORM only — 'ALL' would also clean restored non-bone groups (mianling_main).
+                cleanup_vertex_groups(obj, context=context, limit=0.00001, group_select_mode='BONE_DEFORM')
 
                 for p_name, groups_dict in particle_system_groups.items():
                     p: ParticleSystem = obj.particle_systems[p_name]

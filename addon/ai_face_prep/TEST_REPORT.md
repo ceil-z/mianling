@@ -1,3 +1,40 @@
+# 3.2.11 测试记录（2026-12-26，Blender 5.0.0 无头，OFFLINE，无渲染）
+
+## 纯 Python
+- pytest：`tests/`（除 blender_smoke）108 passed（新增 `test_p2_refinements.py` 18 项）；10 个既有测试文件逐个
+  `python tests/test_*.py` 退出 0；全 addon `.py` 通过 `ast.parse(feature_version=(3, 11))`。
+- `blender -b --python tests/blender_smoke.py`：注册/清理冒烟通过（新算子均已注册）。
+
+## 真实模型（`studio/blender/actor_process.py` → `actor_clean.py` → 探针）
+- 灭霸（写实，Tripo FBX）：
+  - 流程 9.0s，52 ARKit 键；`afp_smile_guard` fold_new 6→1（iters 12，damped_verts 48，change 1.0mm，
+    最大位移 8.86mm）；`afp_tongue_corridor` samples [0.35,0.5,0.65,0.8,1.0]，conflicts 3，infeasible 0，
+    trimmed 276，max_trim 6.69mm；`afp_tongue_arc` 低颌弧 max 3.67mm（188 冲突取中）、高颌弧 max 4.86mm（17 冲突）。
+  - 含驱动弧的舌×牙网格（tongue∈{0.25,0.5,0.75,0.8,1.0} × jaw∈{0..1}）：jaw≥0.35 全部 0 对（3.2.10 为 41）；
+    jaw=0.25 为 0/78/92/80/84（旧 0/84/92/84/70）。
+  - face_diag vs 旧版：smile_1 fold_new 6→1、smile_12 12→7、smile_13 17→14、smile12_jaw_0.8 22→20、
+    smile13_jaw_1.0 34→27、squint08_smile08 8→5；pucker08_smile05 0→1 为唯一 +1。
+  - `refine_bound_mouth` 0.40s / 重跑 0.33s（仅 float32 舍入 ≤3.7e-9 m）；绑定态 `clean_weights_safe` 正确拒绝；
+    模拟解绑后 `clean_weights_safe`：变形组 52，权重修改 2901，最大影响 8→4，verts_over_4 6→0，84 非骨组保留；
+    purge=True 清理 84 组（含 DEF_forhead_*），非骨组 0→0，preserved True。
+  - 诊断报告 32,592 字节，schema `afp.diagnostics/1`，plugin_version 3.2.11，parts 5 个，主网格 55 键。
+- 火箭浣熊（卡通，Tripo FBX）：
+  - `afp_smile_guard` fold_new 0（无需平滑，change 0）；`afp_tongue_corridor` conflicts 61 / infeasible 57 /
+    trimmed 251 / max_trim 8.57mm；弧键低 5.66mm / 高 10.47mm。
+  - 含弧舌×牙网格 jaw≥0.35 且 tongue≥0.5 合计 2396→646（tongue≥0.8: 890→342）；jaw=0.25/0.35 全部 0
+    （旧 38/8）；jaw=1.0 t_lower：旧 68/242/210/200/72 → 新 0/0/16/36/26；残余 body_vs_tongue 32–40 为
+    口腔黏膜基线（旧版 34–60）。jaw=0.5 tongue=0.25 仍有 108 对下牙（旧 104）。
+  - face_diag vs 旧版：smile_1/12/13/squint/grin fold_new 各 −1（1→0），其余不增；重叠数因基础网格口腔
+    微差整体 +12～+78（rest 381→410）。
+  - `clean_weights_safe`：变形组 51，修改 3426，最大影响 9→4，verts_over_4 6→0，84 非骨组保留；purge 84→0。
+- 奶龙（卡通 GLB）：流程 OK，52 键 + 眼睑分件；`afp_smile_guard` fold_new 13，平滑无改进 → 保持 13（change 0）；
+  `afp_tongue_corridor` conflicts 66 / infeasible 51 / trimmed 281 / max_trim 15.56mm；弧键低 8.31 / 高 11.16mm。
+
+## 已知观察
+- 同一源 FBX 两次 `one_click_all` 的口腔内部 133 个顶点 Basis 有随机差异（最大 ~37mm，外层网格与键不受影响），
+  属上游口腔修复阶段的非确定性；因此跨构建对比 face_diag 重叠数需看 rest 基线，折面数在同一构建上可复现。
+- `mouthClose` 重建分支在灭霸/火箭/奶龙上均判定 `torn=False / unclosed=False`（未触发替换），沿用 3.2.10 行为。
+
 # 3.2.5 测试记录
 
 - 孔洞：与原始焊接网格逐条比对开放边，眉头、鼻梁侧、外眼角三处新增开口已消失；剩余开放边位于眼窝内部与内眼角折叠处。

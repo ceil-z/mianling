@@ -1,12 +1,12 @@
-# MianLing 3.2.5
+# MianLing 3.2.11
 
 AI facial preparation, repair, rigging, ARKit expressions and facial motion capture for Blender.
 
-**Preview candidate, not a certified cross-platform release.** This repository is updated from the 3.2.5 realistic-face local build. The 3.2.5 code/translation/data provenance review and a fresh native Blender CI matrix are still pending.
+**Preview candidate, not a certified cross-platform release.** This repository ships the 3.2.11 oral/smile/weights/diagnostics workflow. Maintainer ceil-z approved the resource-free 3.2.11 publication on 2026-12-26 (see `RELEASE_REVIEW.json`); the public release excludes the original 16 binding resources. A fresh native Blender CI matrix has not run yet; local headless Blender 5.0.0 validation is recorded in `TEST_REPORT.md`.
 
 ## Install the universal ZIP
 
-1. Obtain `ai_face_prep-3.2.5.zip` from Releases after publication, not the GitHub-generated source archive.
+1. Obtain `ai_face_prep-3.2.11.zip` from Releases after publication, not the GitHub-generated source archive.
 2. In Blender 4.2+, choose Edit → Preferences → Add-ons → Install from Disk. Select the ZIP without unpacking it.
 3. Enable MianLing and open its N-sidebar panel. Keep only one MianLing version enabled.
 4. To enable binding and baking, select a lawfully acquired compatible Faceit 2.3.73 `resources` directory in add-on preferences. The preview release excludes the original 16 unreviewed rig/expression/preset assets. Facial repair may be tested independently.
@@ -41,8 +41,17 @@ python scripts/run_unit_tests.py
 python scripts/build_release.py
 ```
 
-The build script uses Python 3.11+ and writes the universal archive and a SHA-256 checksum to `dist/`.
+The build script uses Python 3.11+ and writes the universal resource-free archive (`dist/ai_face_prep-3.2.11.zip`) and a SHA-256 checksum to `dist/`.
 The GitHub workflow validates, installs, enables and disables the same ZIP on native Blender builds. Registration tests do not establish geometry, rig, mocap or GUI compatibility. See [compatibility](docs/COMPATIBILITY.md).
+
+## Changes in 3.2.11
+
+- Multi-jaw tongue corridor envelope (jawOpen 0.35–1.00) and split arc correctives (`ai_tongue_arc` low jaw + `ai_tongue_arc_jaw` high jaw).
+- Smile crease self-check (`core/smile_guard.py`, Laplacian smoothing of the displacement field with best-state rollback) and idempotent magnitude-cap chin protection.
+- New operators: `aifaceprep.refine_bound_mouth` (in-place mouth refine on a bound mesh), `aifaceprep.clean_weights_safe` (BONE_DEFORM only, verifies non-bone groups are preserved, refuses while bound), `aifaceprep.export_diagnostics` (`afp.diagnostics/1` JSON; optional auto-export after one-click).
+- Offline palette selects the purple-skin branch by colour features instead of character names.
+- 108 pure-Python tests pass (adds `tests/test_p2_refinements.py`, 18 tests).
+- Includes the 3.2.6–3.2.10 local-fork work: mouthClose rebuild, face bone weight cleanup, REST-neutralised source armature, generic animal support, headless A2F frame-rate fix and eyelid squint/wide coupling.
 
 ## Changes in 3.2.5 (since 3.1.4)
 

@@ -1,3 +1,114 @@
+# 3.2.11 — 口腔/微笑/权重/诊断工作流（2026-12-26）
+
+> 2026-12-25 调研清单（`docs/面灵插件维护与升级.md` §2）的 P2 落地：无渲染、Offline 规划可复现。
+> 版本号统一升至 3.2.11；纯 Python 测试 108 项通过（新增 18 项）。
+
+## 口腔：舌走廊多 jaw 包络 + 分段弧校正（`core/tongue_corridor.py` + `_refine_tongue_out_shapekey`）
+- 3.2.10 的舌走廊只在 jawOpen≈0.65 单点求解，换 jaw 后舌头穿牙。现按 `JAW_SAMPLES = (0.35, 0.50,
+  0.65, 0.80, 1.00)` 采样：`LinearTongueCorridor` 复刻原走廊几何（牙/唇下上界），
+  `solve_multi_jaw_to_dz()` 对每个舌顶点求各 jaw 的可行 Z 区间交集并取最小修正，根部（over_w≤0.25）
+  保持原路径；结果写入 `main_mesh["afp_tongue_corridor"]`（samples / conflicts / infeasible / trimmed /
+  max_trim_mm / w_ref）。
+- 中段伸出弧校正拆成两把键：`ai_tongue_arc`（权重 `4t(1-t)`）+ `ai_tongue_arc_jaw`（权重
+  `4t(1-t)·ramp(jawOpen)`，jaw≤0.5 为 0、jaw≥1 为 1）。先解低 jaw 对（0.35–0.50，受上牙/上唇
+  天花板约束），再在高 jaw 对（0.65–1.00）上叠加抬升；每把键用逐对区间交集求解、邻居平滑、
+  有界回滚，结果写入 `main_mesh["afp_tongue_arc"]`。两键在 tongueOut=0/1 处都为 0。
+- 含弧校正的实测（tongue×jawOpen 抽查网格，舌×牙对数合计，jaw≥0.35 且 tongue≥0.5）：
+  灭霸 41 → **0**（jaw≥0.35 全 0）；火箭浣熊 2396 → **646**（jaw≥0.65 仅残留少量下牙/口腔黏膜基线，
+  tongueOut=1.0 时 110 → 58；旧版 jaw=1.0/tongue=0.5 为 242 对下牙）。
+
+## 微笑：折面自检（Laplacian 平滑）+ 幂等下巴保护（`core/smile_guard.py` + `_refine_mouth_smile_shapekeys`）
+- `FoldMetric` 复刻 face_diag 折面指标（相邻面法线 >100° 且较静止增量 >45° 记为 fold_new）；
+  `damp_new_folds()` 对折面边两端点及其一邻域做位移场 Laplacian 平滑（默认 lam=0.7 / lam_nbr=0.3），
+  保留折面数最少的状态，无法改进时原样返回（重复运行幂等）。
+- 下巴保护改为 `cap_chin_delta()`：以上方参考位移 `d_ref` 与平滑 keep(z) 作为**幅度上限**，
+  重复运行不再逐次缩小（3.2.10 是每运行一次乘一次 keep）。
+- 结果写入 `main_mesh["afp_smile_guard"]`（sides z/x_scale、chin_capped、guard fold_new before→after、
+  damped_verts、safe_slider_max=1.2）。实测灭霸 smile 折面 6→1、smile+jawOpen 20→17 / 32→27
+  （7 个 face_diag 组合全部不劣于 3.2.10）；火箭/奶龙 无需平滑（折面 0 / 平滑无改进→不变）。
+
+## 安全权重清理算子 `aifaceprep.clean_weights_safe`（`core/weight_safety.py`）
+- 仅动**变形骨组**（`group_select_mode='BONE_DEFORM'`）：clean(0.01, keep_single) → limit_total(4)
+  → normalize_all；真实选中并激活对象（后台 `temp_override` 对 clean/limit_total 无效）。
+- 绑定态拒绝执行（面灵 `DEF-*`/`mianling*` 非骨组会被 BONE_DEFORM 误当变形组清理）；可选
+  `purge_mianling_groups=True` 只清 `DEF-`/`DEF_`/`mianling*` 且跳过锁权重组，保留其余非骨组
+  并用 sha256 校验清理前后非骨组权重不变。报告写入 `mesh_obj["afp_weight_clean_safe"]`。
+- 实测（模拟解除绑定后）：灭霸变形组 52、权重修改 2901、最大影响 8→4、verts_over_4 6→0、
+  84 个非骨组保留；火箭 51 组、修改 3426、最大影响 9→4、84 组保留；purge 后 84→0。
+- `mianling/core/vgroup_utils.cleanup_vertex_groups()` 增加 `limit/keep_single/group_select_mode`
+  参数；`mianling/rigging/rig_join_to_body.py` 末尾清理改为 `BONE_DEFORM`。
+
+## 精修已绑定口部 `aifaceprep.refine_bound_mouth`（`refine_bound_mouth()`）
+- 不重绑、不重切，直接对已烘焙模型重跑微笑防折 / mouthClose / 舌走廊三项并更新 `afp_mouth_refine`
+  与状态栏摘要；要求 `afp_mouth_repaired` 且 analysis 与主网格一致。实测灭霸 0.3–0.4s、火箭 0.2s，
+  重复运行仅 float32 舍入级变化（≤1.2e-7 m）。
+
+## 诊断报告 `aifaceprep.export_diagnostics`（`core/diagnostics.py`）
+- 新算子导出 `afp.diagnostics/1` JSON：插件版本（读 `blender_manifest.toml`，扩展加载时无 bl_info）、
+  场景/主网格 `afp_*` 属性、形态键、修改器、顶点组、骨架与面捕约束、AI_Eye/Eyelid/Teeth/Tongue
+  分件形态键与全部驱动（表达式+变量）；路径支持 `//` 相对 blend。
+- 面板「诊断与维护」新增报告路径、一键流程后自动导出开关；`OneClickAll` 成功后可选导出并把路径
+  追加到状态消息（默认关闭）。
+
+## 离线 palette 泛化（`core/ai_planner.py`）
+- 角色名特判 `is_purple_titan` 改为颜色特征 `is_purple_skin`（红蓝均显著高于绿，或 prompt 含紫肤色
+  描述词），不再依赖 thanos/灭霸/titan 字样；示例文本同步泛化。紫肤色分支仍适配冰蓝虹膜/象牙牙釉质/
+  梅紫黏膜。
+
+## 版本与测试
+- `blender_manifest.toml` / `__init__.py` bl_info / `eyelid_blink.REVISION` / `feature_controls.REVISION` /
+  `plan_context.SCHEMA` / `mianling/panels/ui.py` / `ui/panel.py` 全部统一 3.2.11。
+- 新增 `tests/test_p2_refinements.py`（18 项，可直接 `python` 或 pytest）：舌多 jaw 走廊与弧/折面度量与
+  平滑幂等/下巴上限/权重统计与残组名/诊断报告与版本读取/离线紫肤色判定。全部 108 项通过。
+- `tests/blender_smoke.py`：版本 3.2.11，并检查 `one_click_all / refine_bound_mouth / clean_weights_safe /
+  export_diagnostics` 四个算子均已注册。
+
+# 3.2.10 — 本地 fork 转正（通用动物支持 + 仓库级修正）
+
+> 本地 fork 维护归档版：以上游 ceil-z/mianling v3.2.5（2026-12-16）为基线，合并 2026-12-13～15 的本地
+> fork 修复（原代码内 REVISION 已到 3.2.10，但 manifest / bl_info / 面板此前仍停留在 3.2.5 或 3.1.4）。
+> 版本号现统一为 3.2.10；完整维护说明见 `dev/notes/面灵插件维护与升级.md`。
+
+## 修复（2026-12-25）
+- A2F 无头导入帧率：`MIANLING_OT_ImportA2FMocap._prepare_import_metadata()` 从 JSON 读取 `exportFps`
+  与 `numPoses`（52→ARKIT / 46→A2F，缺 `numPoses` 时按 `weightMat` 列数推断），在 `invoke()` 与
+  `execute()` 两条路径都会调用。此前仅 `invoke()` 读取，`EXEC_DEFAULT` 无头调用被固定为 60 行/秒。
+  依赖旧行为的 `projects/mianling-intro/scripts/assemble_host.py` 已同步删除 `record_frame_rate=30.0`。
+- 眼睑旋转壳联动：`AI_Eyelid_L/R` 的 blink 旋转 driver 除 `eyeBlinkLeft/Right` 外新增
+  `eyeSquint*`（`+0.62`）与 `eyeWide*`（`-0.35`）变量：
+  `base + span * clamp(max(v, 0.62 * s - 0.35 * w))`，微笑/眯眼/睁大时眼睑与睫毛同步运动，
+  纯眨眼（v=1）仍完全闭合。`_add_shapekey_simple_driver()` 新增可选 `extra_vars` 参数；
+  已有模型由 `projects/mianling-intro/scripts/eye_fix.py` 重写（已改为从现有 driver 解析 base/span，
+  不再硬编码 3.2.5 角度常量）。
+
+## 本地 fork 既有修复（3.2.6–3.2.10，本次正式归入版本号）
+- 口部与口腔：新增 `_refine_mouth_close_shapekey`（`core/mianling_bridge.py`）：在 open-mouth / 鸟喙等
+  被 Faceit 撕裂或过度拉伸的网格上重建 `mouthClose`（企鹅翻面 12→6、最大拉伸 13.77×→4.11×）。
+- 面部权重保护：新增 `_sanitize_face_bone_weights`（`core/mianling_bridge.py`）：限制眉/面部骨权重向
+  非面部区域外溢（Meshy 后脑位移 13.6 mm→0.000 mm）；烘焙前将身体骨架 REST 中性化，避免非中性姿态
+  污染 ARKit 形态键。
+- 通用动物 / 非人形支持（3.2.9）：新增 `core/generic_face_rules.py`——`.l/.r`、`_L/_R`、`Left/Right`
+  等骨名左右识别；宽嘴口裂与 BVH 可见性适配（`core/mouth_repair.py`）；眼睑铰链轴按视线/面部朝向
+  选择（`core/eye_repair.py`）；无齿物种自动识别（`detect_toothless_species`，离线与在线规划均接入，
+  用户显式提牙/尖牙时优先）。
+- 眼睑：`eyelid_blink` / `feature_controls` 的 `REVISION` 升至 3.2.10；眼睑旋转驱动角度按模型分析值
+  生成（3.2.9 起）。
+- 回归测试：新增 `tests/test_generic_animal_support.py`（14 项）；`test_blink_and_jaw.py` 补齐 3.2.8
+  回归项；fork 纯 Python 测试共 90 项通过（原安装版 85 + blink 回归 2 + 网络权限 3）。
+
+## 合并自上游仓库（v3.2.5 main）
+- `core/ai_planner.py`：新增 `_blender_online_allowed()`，在云端规划请求与 `test_api_connection` 前
+  检查 `bpy.app.online_access`，Blender 禁止在线访问时直接回退本地方案（保留本地无齿物种提示逻辑）。
+- 新增 `tests/test_release_network.py`（3 项，无网络调用）。
+- `tests/blender_smoke.py`：版本断言更新为 3.2.10；`preferences.bl_idname` 检查改为
+  `type(preferences).bl_idname`（兼容 Blender 5.x）。
+
+## 版本卫生
+- `blender_manifest.toml`、`__init__.py` bl_info、`core/plan_context.py` SCHEMA、`mianling/panels/ui.py`
+  与 `ui/panel.py` 版本标签统一为 3.2.10。
+- `tests/test_generic_animal_support.py` 的 `unittest.main()` 移到文件末尾（此前放在文件中部，
+  pytest 收集不到后 3 项；直接 `python` 运行也会提前退出）。
+
 # 3.2.5 — 面部孔洞与下唇翻折修复
 
 - 修复 3.2.4 新增的面部孔洞：眼区局部细分对“两条边被细分”的相邻三角形生成了零面积碎片，旧边残留成开口

@@ -22,9 +22,9 @@
 4.1 及更早版本不支持本扩展安装；Linux ARM、其他 OS/架构和未来版本未列入矩阵。
 
 ## 已实现的自动验证
-`ci.yml`：Windows/macOS/Linux 上的 Python 3.11 和 3.13 单元测试与构建。
+`ci.yml`：Windows/macOS/Linux 上的 Python 3.11 和 3.13 单元测试与构建（3.2.11 纯 Python 测试 108 项）。
 `release.yml`：24 个固定原生 Blender 目标，从官方发布站下载测试程序并核对 SHA-256，使用独立临时用户目录，执行 manifest/ZIP 验证、从磁盘安装、插件启用/禁用两轮和注册接口检查，记录 Blender/Python/NumPy/平台。
-说明：3.1.4 版本曾记录 23/24 个原生目标通过；当前 3.2.5 的写实模型几何、眼部/口部/下颌与网络改动尚未在新的原生 Blender 矩阵中验证，上表状态仍为“未运行”。
+说明：3.1.4 版本曾记录 23/24 个原生目标通过；3.2.11 已在本机 Windows x64 + Blender 5.0.0 无头完成注册冒烟、`extension validate`、纯 Python 108 项与三个真实模型（灭霸/火箭浣熊/奶龙）全流程验证（见 `TEST_REPORT.md`），但 3.2.10/3.2.11 的改动尚未在 GitHub Actions 原生矩阵中运行，上表状态仍为“未运行”。
 这些任务在 GitHub Actions 实际运行后才能产生验证结果。原生矩阵下载体积较大，可能消耗 Actions 时间和费用；运行器名称、配额及可用性以 GitHub 当前账户为准。
 
 ## 仍需人工测试

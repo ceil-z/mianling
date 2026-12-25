@@ -1,23 +1,28 @@
-# 面灵 MianLing 3.2.5 — GitHub release candidate
+# 面灵 3.2.11 — 本地 fork（口腔/微笑/权重/诊断工作流）
 
-Blender 4.2+ universal extension. This ZIP contains the add-on source, NOT the original Faceit binding resources.
-从 Blender 偏好设置 → 插件 → 从磁盘安装本 ZIP（无需解压）。启用后在 3D 视图 N 面板找到面灵。
-无需系统 Python / pip；使用 Blender 自带 Python 和 NumPy。
-未提供原模板时可测试面部诊断、修复及贴图生成；绑定、烘焙和模板依赖功能需合法取得的原版 Faceit 2.3.73 资源。
-在插件偏好设置「面部动画资源目录」选择 resources 文件夹（直接包含 FaceitRig.blend、FaceitLandmarks.blend、expressions 等）。
-不要把授权未核实的资源上传公开仓库。见 NOTICE.md 与 ASSET_INVENTORY.csv。
-现为预发行候选；未完成跨平台 Blender 实机验证。保留原 GPL 与版权声明。
-本版 3.2.5 新增写实真人适配路线（贴图眼裂/唇线投影分析、写实眼球与眼睑包裹、球面眨眼、下唇权重修复）；写实模型请从原始 GLB 副本重新执行步骤 1–4。
+> 本地 fork 转正版：基于上游 ceil-z/mianling v3.2.5（2026-12-16）与本地 v3.2.6–3.2.11 修复合并；
+> 版本号对齐代码 `REVISION="3.2.11"`。变更见 CHANGELOG.md 顶部；维护/升级流程见
+> `dev/notes/面灵插件维护与升级.md`。本 fork 保留原 GPL-3.0-or-later 与版权声明，资源清单与
+> 再分发限制不变（见 NOTICE.md）。
 
-## 手机面捕 / Mobile capture
+## 3.2.11 更新（P2 口腔/微笑/权重/诊断）
+- 舌走廊多 jaw 包络（0.35–1.00 采样）+ 分段弧校正（`ai_tongue_arc` 低颌 / `ai_tongue_arc_jaw` 高颌）：
+  含弧校正的舌×牙抽查网格 jaw≥0.35 舌穿牙 灭霸 41→0、火箭 2396→646。
+- mouthSmile 折面自检（`core/smile_guard.py`，折面边 Laplacian 平滑，保留最优态、幂等）+
+  幂等下巴保护（幅度上限，重复运行不再逐次缩小）。灭霸 smile 折面 6→1、smile+jawOpen 20→17 / 32→27。
+- 新算子：`aifaceprep.refine_bound_mouth`（精修已绑定口部，不重绑）、
+  `aifaceprep.clean_weights_safe`（仅变形骨组的安全权重清理，保留/校验非骨组，绑定态拒绝）、
+  `aifaceprep.export_diagnostics`（`afp.diagnostics/1` 诊断报告，面板可设自动导出）。
+- 离线 palette 不再按角色名特判（紫肤色改为颜色特征）；测试 108 项通过（新增 `tests/test_p2_refinements.py` 18 项）。
 
-Android 用户可尝试 OpenFaceMocap v2.1.0-alpha2 的 Live Link Face v6 模式，苹果用户可从 [App Store 下载 Live Link Face](https://apps.apple.com/cn/app/live-link-face/id1495370836) 并选择 Live Link (ARKit)。
-两者均使用电脑局域网 IP、UDP 21111，面灵选择 Live Link Face 接收器；停止接收后点击「导入OSC录音」生成关键帧。
-安卓 APK 标注 MIT License，完整源码和许可待补齐，实机兼容性尚待验证；本 Blender ZIP 不包含手机 APK。参见仓库 docs/MOBILE_MOCAP.md。
-面灵 GPL-3.0-or-later 与安卓客户端许可分别保留，苹果客户端由 Epic Games 独立提供。
+## 3.2.10 更新（本地 fork 转正）
+- 合并上游仓库修正：遵守 Blender 全局在线访问开关 `bpy.app.online_access`；`blender_smoke.py`
+  兼容 Blender 5.x；新增网络权限回归测试。
+- 统一版本号：manifest / `bl_info` / plan_context / 面板标签 = 3.2.10。
+- 归入本地既有修复：通用动物骨名与宽嘴/铰链轴、无齿物种识别、mouthClose 精修、面部骨权重清理、
+  烘焙前骨架 REST 中性化、眼睑旋转驱动按模型分析取值（明细见 CHANGELOG.md）。
 
-## Original 3.2.5 local-build instructions (historical / 本地包历史说明)
-# 面灵 3.2.5 — 写实真人适配版
+# 面灵 3.2.5 — 写实真人适配版（历史）
 
 ## 3.2.5 更新
 - 修复 3.2.4 眼区细分带来的面部孔洞；封闭眼角折叠清理后的小孔。

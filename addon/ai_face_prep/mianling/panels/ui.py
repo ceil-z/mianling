@@ -90,7 +90,7 @@ class MIANLING_PT_MainPanel(bpy.types.Panel):
         scene = context.scene
         layout = self.layout
         info = layout.column(align=True)
-        info.label(text="面灵 3.2.5 · 内置动画引擎")
+        info.label(text="面灵 3.2.11 · 内置动画引擎")
         info.label(text="基于 Faceit 2.3.73 / Fynn Braren")
         info.label(text="GPL-3.0-or-later · 无担保")
         box = layout.box()

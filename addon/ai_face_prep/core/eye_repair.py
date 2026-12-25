@@ -21,6 +21,7 @@ import bpy
 from mathutils import Euler, Matrix, Vector
 from mathutils.bvhtree import BVHTree
 
+from .generic_face_rules import hinge_axis_should_use_gaze
 from .face_analyzer import (
     _load_main_albedo_pixels,
     clear_stale_custom_normals,
@@ -2988,12 +2989,12 @@ def repair_eyes_and_generate_eyeballs(
     ):
         if side in carved_rim_world and len(carved_rim_world[side]) >= 4:
             rim_pts = carved_rim_world[side]
-            rim_ctr = sum(rim_pts, Vector()) / len(rim_pts)
-            sock_axis = (rim_ctr - ctr_clean)
-            if sock_axis.length > 1e-4:
-                sock_axis.normalize()
-            else:
-                sock_axis = gaze_side or Vector((0.0, forward_sign, 0.0))
+            # 3.2.9: the carved rim is a ring centered on the eyeball, so (rim_ctr - eye_ctr)
+            # is near-zero noise (it pointed sideways/backward on the frog and rotated the
+            # eyelid shell over the open eye!). The hinge frame must use the face forward axis.
+            sock_axis = Vector((0.0, float(forward_sign), 0.0))
+            if gaze_side is not None and hinge_axis_should_use_gaze(gaze_side.y, forward_sign):
+                sock_axis = gaze_side
             max_eye_r = max((v.co - ctr_clean).length for v in e_obj_s.data.vertices) if len(e_obj_s.data.vertices) else avg_rad
             el_obj, open_top_rad, close_bot_rad = _create_rotating_eyelid_shell_object(
                 side=side,

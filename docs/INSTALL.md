@@ -1,14 +1,14 @@
 # 安装指南 / Installation
 
 ## 正确的文件
-从磁盘安装的是 `ai_face_prep-3.2.5.zip`（根目录包含 `blender_manifest.toml` 和 `__init__.py`）。
+从磁盘安装的是 `ai_face_prep-3.2.11.zip`（公开包不含 `mianling/resources`；绑定/烘焙需另配合法 Faceit 2.3.73 资源目录）（根目录包含 `blender_manifest.toml` 和 `__init__.py`）。
 GitHub 源码下载和 GitHub 发布总包外层 ZIP 都不能直接安装。
 
 ## Windows / macOS / Linux
 - 使用 Blender 官方对应系统和 CPU 架构的版本：Windows x64/ARM64、macOS Apple Silicon 或 Intel（4.x）、Linux x64。
 - Windows 与 macOS 的安装菜单相同；Mac 上也从 Blender 内部安装，不执行终端命令，不关闭 Gatekeeper。
 - Blender 4.2 及以上的扩展机制。安装时选择 ZIP，不需要解压，不需要管理员权限，不需要额外安装系统 Python。
-- 若安装 3.2.5 前已有面灵同 ID 旧版，请备份项目、禁用旧版、升级，必要时重启。不要重复安装多个旧版。Faceit 可保留独立安装。
+- 若安装 3.2.11 前已有面灵同 ID 旧版，请备份项目、禁用旧版、升级，必要时重启。不要重复安装多个旧版。Faceit 可保留独立安装。
 - Blender 4.1/3.x 不在本扩展最低版本范围。
 
 ## 写实真人模型（3.2.0–3.2.5）

@@ -4,7 +4,7 @@
 bl_info = {
     "name": "面灵 · AI 面部修复与动画",
     "author": "AI Modeling Studio; Fynn Braren (Faceit 原作者)",
-    "version": (3, 2, 5),
+    "version": (3, 2, 11),
     "blender": (4, 2, 0),
     "location": "View3D > Sidebar (N) > 面灵",
     "description": "使用 AI 与几何拓扑修复技术自动修复 Tripo 等 AI 建模人物的眼皮/眼球与嘴唇/口腔/舌头粘连，生成配套 PBR 贴图并一键完成内置面部绑定、形态键烘焙与测试动作",
@@ -154,6 +154,18 @@ if bpy is not None:
         plan_json: StringProperty(name="Plan JSON", default="", options={"HIDDEN"})
         ai_summary: StringProperty(name="AI Summary", default="")
         status_message: StringProperty(name="Status", default="")
+
+        report_json_path: StringProperty(
+            name="诊断报告路径",
+            default="//mianling_diagnostics.json",
+            subtype="FILE_PATH",
+            description="导出诊断报告的 JSON 文件路径（// 表示当前 .blend 所在目录；未保存文件时写入当前工作目录）",
+        )
+        auto_export_report: BoolProperty(
+            name="一键流程后自动导出诊断报告",
+            default=False,
+            description="运行一键修复后，自动把分析/方案/afp_* 属性与形态键信息写入上面的诊断报告 JSON",
+        )
 
     _root_cleanups = []
 

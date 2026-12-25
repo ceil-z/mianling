@@ -23,6 +23,7 @@ import numpy as np
 from .jaw_geometry import collapsed_fan, jaw_weights, solve_jaw
 from .oral_island_cleanup import select_oral_fragments
 from .oral_depth_cleanup import build_oral_reference, select_recessed_oral_sheets
+from .generic_face_rules import mouth_loop_max_x_span
 from .feature_controls import geometry_features
 from .oral_profiles import tooth_variant, tongue_factors, capture_proposal, apply_guarded_profiles
 from .model_adaptation import choose_human_profile, human_canine_height, canine_bite_tip, tongue_vertical_delta
@@ -186,6 +187,7 @@ def _find_mouth_boundary_loop(
     forward_sign: float = -1.0,
     head_d: float = 0.20,
     main_shell_verts: Optional[Set[bmesh.types.BMVert]] = None,
+    mouth_w: Optional[float] = None,
 ) -> Tuple[List[bmesh.types.BMEdge], List[bmesh.types.BMVert]]:
     """Find the largest boundary edge loop strictly on the FRONT mouth opening zone of the main
     head shell (ignoring open back-of-head hair/fur-card loops & detached whisker strips!)."""
@@ -217,7 +219,10 @@ def _find_mouth_boundary_loop(
         cs = [mw @ v.co for v in comp_verts]
         ctr = sum(cs, Vector()) / max(len(cs), 1)
         x_span = (max(p.x for p in cs) - min(p.x for p in cs)) if cs else 0.0
-        if x_span > 0.72 * head_w:
+        # 3.2.9: wide animal mouths (frog/toad/beak) can span almost the full head width;
+        # scale the cap with the measured mouth width instead of rejecting them outright.
+        max_x_span = mouth_loop_max_x_span(head_w, mouth_w)
+        if x_span > max_x_span:
             continue
         if lip_fwd is not None and (ctr.y * forward_sign) < (lip_fwd - 0.34 * head_d):
             continue
@@ -308,7 +313,8 @@ def _capture_original_oral_reference(bm, mw, cx, mouth_z, mouth_w,
     # only if the measured facial shell gives enough local support.
     edges, rim = _find_mouth_boundary_loop(
         bm, mw, cx, mouth_z, head_h, head_w,
-        lip_outer_y=lip_outer_y, forward_sign=forward_sign, head_d=head_d)
+        lip_outer_y=lip_outer_y, forward_sign=forward_sign, head_d=head_d,
+        mouth_w=mouth_w)
     if not _valid_lip_loop(edges, rim, mw, mouth_w):
         rim = []
     handles, points, edges, faces = _oral_topology_snapshot(bm, mw, forward_sign)
@@ -463,6 +469,35 @@ def _flood_clear_existing_cavity(
     max_cav_depth = min(0.50 * head_d, 0.48 * head_h)
     back_limit_fwd = (lip_outer_y * forward_sign) - max_cav_depth
 
+    # 3.2.9: protect the front-visible outer skin with ray-cast visibility.
+    # The flat-plane heuristics above assume a narrow/frontally flat mouth; on wide
+    # curved mouths (frog/toad/muzzle animals) the outer cheeks recede far behind the
+    # center plane and were misclassified as "deep cavity", punching huge holes in the face.
+    # A front-facing orthographic ray from each local face center hits the first visible
+    # surface at that pixel: outer skin/cavity faces that the ray hits are protected, while
+    # the occluded old cavity bag behind the skin is still cleared.
+    from mathutils.bvhtree import BVHTree
+    bm.faces.index_update()
+    bm.verts.index_update()
+    _bvh = BVHTree.FromBMesh(bm)
+    _world_fwd = Vector((0.0, float(forward_sign), 0.0))
+    _mw_inv = mw.inverted()
+    _local_fwd_vec = _mw_inv.to_3x3() @ (_world_fwd * (0.5 * head_d))
+    _ray_len = max(_local_fwd_vec.length, 1e-6)
+    _ray_dir = -_local_fwd_vec.normalized()
+    _vis_win_lo = z_lo - 0.05 * head_h
+    _vis_win_hi = z_hi + 0.03 * head_h
+    _vis_x = mouth_half_w * 1.45
+    visible_outer: Set[bmesh.types.BMFace] = set()
+    for f in bm.faces:
+        c = mw @ f.calc_center_median()
+        if abs(c.x - cx) > _vis_x or not (_vis_win_lo < c.z < _vis_win_hi):
+            continue
+        lc = f.calc_center_median()
+        hit = _bvh.ray_cast(lc + _local_fwd_vec, _ray_dir, _ray_len * 2.0)
+        if hit[0] is not None and hit[2] == f.index:
+            visible_outer.add(f)
+
     # 1. Seed from interior mouth boundary edges (Thanos 52-vert broken teeth OR Boy 28-vert upper teeth plate)
     seeds: Set[bmesh.types.BMFace] = set()
     boundary_seed_faces: Set[bmesh.types.BMFace] = set()
@@ -479,7 +514,7 @@ def _flood_clear_existing_cavity(
             for f in e.link_faces:
                 fc = mw @ f.calc_center_median()
                 wn = (nmat @ f.normal).normalized()
-                if z_lo <= fc.z <= z_hi and is_behind_lip_cut(fc) and not is_exterior_face_skin(fc, wn, is_boundary_sheet=True):
+                if z_lo <= fc.z <= z_hi and is_behind_lip_cut(fc) and not is_exterior_face_skin(fc, wn, is_boundary_sheet=True) and f not in visible_outer:
                     seeds.add(f)
                     boundary_seed_faces.add(f)
 
@@ -495,7 +530,7 @@ def _flood_clear_existing_cavity(
         ):
             continue
         wn = (nmat @ f.normal).normalized()
-        if is_exterior_face_skin(c, wn, is_boundary_sheet=False):
+        if f in visible_outer or is_exterior_face_skin(c, wn, is_boundary_sheet=False):
             continue
         seeds.add(f)
 
@@ -510,7 +545,7 @@ def _flood_clear_existing_cavity(
         for e in cf.edges:
             is_t_junction = len(e.link_faces) > 2
             for nf in e.link_faces:
-                if nf in in_cavity:
+                if nf in in_cavity or nf in visible_outer:
                     continue
                 c = mw @ nf.calc_center_median()
                 if not (
@@ -552,6 +587,8 @@ def _flood_clear_existing_cavity(
                 continue
             n_bdry_edges = sum(1 for e in f.edges if e.is_boundary)
             all_verts_bdry = all(v.is_boundary for v in f.verts)
+            if f in visible_outer:
+                continue
             if n_bdry_edges >= 2 or (all_verts_bdry and cf < front_profile_fwd(c.z) - 0.068 * head_d):
                 wn = (nmat @ f.normal).normalized()
                 if not is_exterior_face_skin(c, wn, is_boundary_sheet=False):
@@ -2221,7 +2258,8 @@ def repair_mouth_and_generate_oral_assets(
             def find_loop():
                 bm.edges.index_update()
                 return _find_mouth_boundary_loop(bm, mw, cx, mouth_z, head_h, head_w,
-                    lip_outer_y=lip_outer_y, forward_sign=forward_sign, head_d=head_d)
+                    lip_outer_y=lip_outer_y, forward_sign=forward_sign, head_d=head_d,
+                    mouth_w=mouth_w)
             loop_edges, ordered_loop = find_loop()
             if not _valid_lip_loop(loop_edges, ordered_loop, mw, mouth_w) and minfo["has_oral_cavity"]:
                 stats["removed_cavity_faces"] += cut_slit()

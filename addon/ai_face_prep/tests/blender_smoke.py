@@ -8,9 +8,9 @@ import importlib
 
 candidates = [m.__name__ for m in addon_utils.modules(refresh=True)
               if m.__name__.rsplit(".", 1)[-1] == "ai_face_prep"
-              and tuple(getattr(m, "bl_info", {}).get("version", ())) == (3, 2, 5)]
+              and tuple(getattr(m, "bl_info", {}).get("version", ())) == (3, 2, 11)]
 if len(candidates) != 1:
-    raise RuntimeError("Install exactly one ai_face_prep 3.2.5 first: " + repr(candidates))
+    raise RuntimeError("Install exactly one ai_face_prep 3.2.11 first: " + repr(candidates))
 name = candidates[0]
 # Leave a user's original Faceit enabled if it is already installed and enabled.
 original_enabled = sorted(a.module for a in bpy.context.preferences.addons
@@ -34,7 +34,8 @@ for _ in range(2):
     for op in ("generate_rig", "smart_bind", "append_action_to_mianling_rig",
                "generate_shapekeys", "face_object_warning_check"):
         getattr(bpy.ops.mianling, op).get_rna_type()
-    bpy.ops.aifaceprep.one_click_all.get_rna_type()
+    for aop in ("one_click_all", "refine_bound_mouth", "clean_weights_safe", "export_diagnostics"):
+        getattr(bpy.ops.aifaceprep, aop).get_rna_type()
     bridge = importlib.import_module(name + ".core.mianling_bridge")
     assert bridge.ensure_mianling_available()[0]
     assert bridge._import_mianling_submodule("core.mianling_data").__name__ == name + ".mianling.core.mianling_data"

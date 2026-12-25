@@ -2,7 +2,7 @@
 from copy import deepcopy
 import math,re,colorsys
 from .model_adaptation import human_teeth_request, requested_tongue_thickness
-REVISION="3.1.3"
+REVISION="3.2.11"
 PARTS=("iris","teeth","tongue")
 DEFAULT={"teeth_style":"default","fang_strength":.65,"tongue_style":"default",
          "tongue_thickness_scale":1.0,"tongue_width_custom":False,
@@ -111,6 +111,40 @@ def merge_features(raw,base,desc):
             elif k=="tongue_width_custom":out[k]=v is True
     return out
 
+
+TOOTHLESS_SPECIES_TERMS = (
+    "企鹅", "penguin", "鹦鹉", "parrot", "鸟", "bird", "鸡", "chicken",
+    "鸭", "duck", "鹅", "goose", "青蛙", "蟾蜍", "蝌蚪", "蛙", "frog", "toad", "tadpole",
+    "乌龟", "海龟", "陆龟", "turtle", "tortoise",
+)
+TEETH_POSITIVE_TERMS = (
+    "牙齿", "牙列", "牙釉", "獠牙", "尖牙", "犬齿", "虎牙", "龅牙",
+    "teeth", "tooth", "fang", "fangs", "tusk", "tusks", "canine", "canines",
+)
+
+
+def detect_toothless_species(*texts):
+    """Return the matched toothless-species term from prompt / asset names, or None."""
+    t = " ".join(str(x or "") for x in texts).lower()
+    for w in TOOTHLESS_SPECIES_TERMS:
+        if w.isascii():
+            if re.search(r"(?<![a-z])" + re.escape(w) + r"(?![a-z])", t):
+                return w
+        elif w in t:
+            return w
+    return None
+
+
+def positive_teeth_request(desc):
+    """True when the user explicitly asks FOR teeth/fangs (not an absence request)."""
+    if requested_absence(desc, "teeth"):
+        return False
+    ss = scopes(desc)
+    text = (ss.get("teeth", ("", ""))[1] or ss.get("teeth", ("", ""))[0] or "").lower()
+    if not text or is_default(text):
+        return False
+    return has(text, *TEETH_POSITIVE_TERMS)
+
 def color_for(t, general=False,part="iris"):
     # In a general clause, require the color to be directly associated with
     # the feature. Separate feature fields can use plain color words.
@@ -144,7 +178,7 @@ def needs_color_override(col,current,text,offline):
         return min(abs(h-a),1.-abs(h-a))>.13 or b<.14
     except (ValueError,TypeError):return True
 
-def apply_explicit(plan,desc,offline=False):
+def apply_explicit(plan,desc,offline=False,auto_toothless=False):
     out=deepcopy(plan);a=out["anatomy"];p=out["palette"];f=dict(DEFAULT)
     f.update(out.get("features",{}));warnings=[]
     ss=scopes(desc)
@@ -223,6 +257,12 @@ def apply_explicit(plan,desc,offline=False):
     # Explicit omission is deterministic, independent of API availability.
     # Conversely, never remove an entire organ solely on an unsolicited AI guess.
     if requested_absence(desc,"teeth"):
+        f["teeth_style"]="toothless"
+    elif auto_toothless and not positive_teeth_request(desc):
+        # 3.2.9: species-aware default (penguin/bird/frog/turtle etc. have no teeth).
+        # Explicit teeth/fang wording overrides this; explicit "无牙齿" handled above.
+        if f.get("teeth_style") != "toothless":
+            warnings.append("检测到无齿物种特征（企鹅/鸟类/蛙类等），已自动按无牙齿（仅牙龈）处理；如需牙齿请在提示词中明确写出牙齿/尖牙")
         f["teeth_style"]="toothless"
     elif f.get("teeth_style")=="toothless":
         f["teeth_style"]="default"

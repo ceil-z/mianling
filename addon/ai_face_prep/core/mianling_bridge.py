@@ -20,6 +20,8 @@ import math
 import numpy as np
 
 from .jaw_geometry import rotate_jaw, lip_gap
+from .smile_guard import FoldMetric, cap_chin_delta, damp_new_folds
+from .tongue_corridor import LinearTongueCorridor, solve_multi_jaw_to_dz
 from typing import Any, Dict, List, Optional, Set, Tuple
 
 import bmesh
@@ -696,9 +698,11 @@ def _add_shapekey_simple_driver(
     src_sk_name: str,
     expr: str,
     index: int = -1,
+    extra_vars: Optional[Dict[str, str]] = None,
 ) -> None:
     """Attach a sandbox-safe Blender Simple-Expression Driver reading main_mesh's ARKit shape key `v`.
-    Evaluates cleanly even when Blender's 'Auto Run Python Scripts' security setting is disabled."""
+    Evaluates cleanly even when Blender's 'Auto Run Python Scripts' security setting is disabled.
+    `extra_vars` maps driver variable names to extra main_mesh ARKit shape keys (missing keys skipped)."""
     try:
         if index >= 0:
             target_id_owner.driver_remove(data_path, index)
@@ -721,6 +725,16 @@ def _add_shapekey_simple_driver(
     tgt.id_type = "KEY"
     tgt.id = main_mesh.data.shape_keys
     tgt.data_path = f'key_blocks["{src_sk_name}"].value'
+    for var_name, sk_name in (extra_vars or {}).items():
+        if sk_name not in main_mesh.data.shape_keys.key_blocks:
+            continue
+        ev = drv.variables.new()
+        ev.name = var_name
+        ev.type = "SINGLE_PROP"
+        et = ev.targets[0]
+        et.id_type = "KEY"
+        et.id = main_mesh.data.shape_keys
+        et.data_path = f'key_blocks["{sk_name}"].value'
     drv.expression = expr
 
 
@@ -1105,13 +1119,29 @@ def _refine_eyelid_blink_shapekeys(
             # Sandbox-safe Simple Expression: dead-straight horizontal great circle sweeps cleanly from
             # `-open_top_rad` (t=0, hidden inside skull) through `0` (t~0.5, razor-straight mid-blink!)
             # to `+close_bot_rad` (t=1, tightly closed)! Works even with Auto-Run Python Scripts OFF!
+            # Also follow eyeSquint (partial close, 62%) and eyeWide (opens back up, -35%)
+            # so smiling / squinting / wide-eyed combos move the lid shell together with the
+            # eyelashes instead of leaving the eyes static. Pure blink (v=1) stays fully closed.
+            side_word = "Left" if side == "L" else "Right"
+            kbs_main = main_mesh.data.shape_keys.key_blocks
+            squint_key = f"eyeSquint{side_word}"
+            wide_key = f"eyeWide{side_word}"
+            extra_vars: Dict[str, str] = {}
+            lid_term = "v"
+            if squint_key in kbs_main and wide_key in kbs_main:
+                extra_vars = {"s": squint_key, "w": wide_key}
+                lid_term = "max(v, 0.62 * s - 0.35 * w)"
+            elif squint_key in kbs_main:
+                extra_vars = {"s": squint_key}
+                lid_term = "max(v, 0.62 * s)"
             _add_shapekey_simple_driver(
                 el_obj,
                 "rotation_euler",
                 main_mesh,
                 sk_name,
-                f"{-open_top_rad:.5f} + {total_sweep:.5f} * max(0.0, min(1.0, v))",
+                f"{-open_top_rad:.5f} + {total_sweep:.5f} * max(0.0, min(1.0, {lid_term}))",
                 index=0,
+                extra_vars=extra_vars,
             )
             # Keep the carved circular eye socket on main_mesh completely clean & clipping-free
             # while the rigid spherical shell rotates smoothly over the eyeball from t=0.0 -> 1.0!
@@ -2385,15 +2415,17 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
             ut_bite_z = min(p.z for p in ut_front)
 
     # Measure live front-center UPPER LIP bottom ceiling & LOWER LIP top floor from main_mesh [jawOpen]!
+    # 3.2.11: keep rest Z + jawOpen delta samples so lip bounds can be evaluated at every jawOpen
+    # sample of the multi-jaw tongue corridor (not only at w_ref).
     w_ref = 0.65
-    up_lip_z_ref = mouth_z + 0.003
-    lo_lip_z_ref = lt_bite_z_rest + w_ref * (lt_bite_z_jaw - lt_bite_z_rest) - 0.002
+    up_lip_z0: List[float] = []
+    up_lip_dz: List[float] = []
+    lo_lip_z0: List[float] = []
+    lo_lip_dz: List[float] = []
     if main_mesh.data.shape_keys and "jawOpen" in main_mesh.data.shape_keys.key_blocks:
         m_mw = main_mesh.matrix_world
         m_bas = main_mesh.data.shape_keys.key_blocks["Basis"]
         m_jaw = main_mesh.data.shape_keys.key_blocks["jawOpen"]
-        up_zs: List[float] = []
-        lo_zs: List[float] = []
         z_band = max(0.010, 0.28 * mouth_w)
         fwd_cut = lip_outer_fwd - max(0.010, 0.22 * mouth_w)
         for i in range(len(m_bas.data)):
@@ -2404,15 +2436,25 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
                 continue
             p1 = m_mw @ m_jaw.data[i].co
             dz = p1.z - p0.z
-            z_at_ref = p0.z + w_ref * dz
             if dz > -0.0035:
-                up_zs.append(z_at_ref)
+                up_lip_z0.append(float(p0.z))
+                up_lip_dz.append(float(dz))
             else:
-                lo_zs.append(z_at_ref)
-        if up_zs:
-            up_lip_z_ref = min(up_zs)
-        if lo_zs:
-            lo_lip_z_ref = max(lo_zs)
+                lo_lip_z0.append(float(p0.z))
+                lo_lip_dz.append(float(dz))
+
+    def _up_lip_at(w: float) -> float:
+        if up_lip_z0:
+            return min(z + w * d for z, d in zip(up_lip_z0, up_lip_dz))
+        return mouth_z + 0.003
+
+    def _lo_lip_at(w: float) -> float:
+        if lo_lip_z0:
+            return max(z + w * d for z, d in zip(lo_lip_z0, lo_lip_dz))
+        return lt_bite_z_rest + w * (lt_bite_z_jaw - lt_bite_z_rest) - 0.002
+
+    up_lip_z_ref = _up_lip_at(w_ref)
+    lo_lip_z_ref = _lo_lip_at(w_ref)
 
     # 1. FIRST: Ground `AI_Tongue [jawOpen]` naturally with `AI_Lower_Teeth [jawOpen]` & keep behind lower teeth!
     tg_jaw_kb = t_kbs.get("jawOpen")
@@ -2531,7 +2573,25 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
         teeth_ramp_end = lt_back_ref - 0.0005
         teeth_ramp_start = teeth_ramp_end - max(0.007, 0.24 * tg_len)
 
+        corridor = LinearTongueCorridor(
+            mouth_width=mouth_w,
+            lip_outer_fwd=lip_outer_fwd,
+            ut_bite_z=ut_bite_z,
+            lt_bite_rest=lt_bite_z_rest,
+            lt_bite_jaw=lt_bite_z_jaw,
+            lt_back_rest=lt_back_rest,
+            lt_back_jaw=lt_back_jaw,
+            lt_front_rest=lt_front_rest,
+            lt_front_jaw=lt_front_jaw,
+            tg_len=tg_len,
+            up_lip_at=_up_lip_at,
+            lo_lip_at=_lo_lip_at,
+        )
+
         to_w: List[Vector] = []
+        to_dz_target: List[float] = []
+        to_fwd_final: List[float] = []
+        to_half_h: List[float] = []
         for i, p0 in enumerate(basis_w):
             p0_fwd = tg_fwds[i]
             u_i = max(0.0, min(1.0, (p0_fwd - y_root_fwd) / tg_len))
@@ -2583,36 +2643,91 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
             new_y = new_fwd * forward_sign
             p_to = Vector((new_x, new_y, new_z))
             to_w.append(p_to)
+            to_dz_target.append(new_z - p0.z)
+            to_fwd_final.append(new_fwd)
+            to_half_h.append(cur_half_h)
+
+        # 3.2.11 MULTI-JAW ENVELOPE: the same tongueOut key blends with jawOpen 0..1. Trim its Z
+        # delta so every sampled jaw (0.35/0.50/0.65/0.80/1.00) stays inside the corridor instead
+        # of solving only at w_ref=0.65 (low jaw pierced upper incisors, high jaw hit lower teeth
+        # / the mouth floor). Vertices behind the teeth (over_w <= 0.25) keep their root path.
+        to_dz_arr, corridor_info = solve_multi_jaw_to_dz(
+            basis_z=np.array([p.z for p in basis_w], dtype=float),
+            jaw_dz=np.array([tg_jaw_w[i].z - basis_w[i].z for i in range(len(basis_w))], dtype=float),
+            to_dz_target=np.array(to_dz_target, dtype=float),
+            new_fwd=np.array(to_fwd_final, dtype=float),
+            cur_half_h=np.array(to_half_h, dtype=float),
+            corridor=corridor,
+        )
+        corridor_info['w_ref'] = w_ref
+        try:
+            main_mesh["afp_tongue_corridor"] = json.dumps(corridor_info, ensure_ascii=False)
+        except Exception:
+            pass
+        for i, p_to in enumerate(to_w):
+            p_to.z = basis_w[i].z + float(to_dz_arr[i])
             to_kb.data[i].co = tg_mw_inv @ p_to
 
-        # 3. THIRD: Quadratic-Bezier mid-protrusion arch corrective (`ai_tongue_arc`) driven by a
-        #    sandbox-safe Simple Expression `4 * v * (1 - v)` on `tongueOut`. Because the resting tongue
-        #    sits below the lower incisors in the mouth floor, a straight linear shape key chord dips
-        #    through the lower incisors around `tongueOut=0.35..0.65`. `ai_tongue_arc` arches smoothly
-        #    up & over the lower incisors during mid-protrusion while staying strictly beneath the upper
-        #    teeth/lip, and vanishes cleanly (`4*1*0 = 0`) at both `tongueOut=0` and `tongueOut=1`!
+        # 3. THIRD: mid-protrusion arch corrective, split into a low-jaw key (`ai_tongue_arc`,
+        #    weight 4t(1-t)) and a high-jaw add-on (`ai_tongue_arc_jaw`, weight 4t(1-t)*ramp(j),
+        #    ramp 0 at jaw<=0.5 -> 1 at jaw>=1.0), both sandbox-safe Simple Expressions on
+        #    tongueOut `v` and jawOpen `j`. Because the resting tongue sits below the lower
+        #    incisors, a straight linear shape key chord dips through them around tongueOut=0.35..0.65.
+        #    A single shared arc could not serve both ends: the low jaw has a tight ceiling under the
+        #    upper incisors while the high jaw needs more lift over the lower incisors. 3.2.11 solves
+        #    the low-jaw pairs first, then the high-jaw pairs on top of that lift, intersecting
+        #    per-pair bounds instead of last-write-wins. Both keys vanish at tongueOut 0 and 1.
         tg_sk = tongue_obj.data.shape_keys
-        if "ai_tongue_arc" in tg_sk.key_blocks:
-            tongue_obj.shape_key_remove(tg_sk.key_blocks["ai_tongue_arc"])
+        for _arc_name in ("ai_tongue_arc", "ai_tongue_arc_jaw"):
+            if _arc_name in tg_sk.key_blocks:
+                tongue_obj.shape_key_remove(tg_sk.key_blocks[_arc_name])
 
         jaw_d = [tg_jaw_w[i] - basis_w[i] for i in range(len(basis_w))]
         to_d = [to_w[i] - basis_w[i] for i in range(len(basis_w))]
-        arc_dz = [0.0] * len(basis_w)
+        n_tg = len(basis_w)
 
-        tg_adj: List[List[int]] = [[] for _ in range(len(basis_w))]
+        tg_adj: List[List[int]] = [[] for _ in range(n_tg)]
         for e in tongue_obj.data.edges:
             a, b = e.vertices[0], e.vertices[1]
             tg_adj[a].append(b)
             tg_adj[b].append(a)
 
-        mid_pairs = ((0.40, 0.50), (0.35, 0.35), (0.50, 0.65), (0.28, 0.25), (0.58, 0.75))
+        arc_lo_pairs = (
+            (0.35, 0.50), (0.35, 0.35), (0.28, 0.25), (0.40, 0.50), (0.50, 0.65),
+            (0.50, 0.50), (0.50, 0.35), (0.45, 0.75), (0.50, 0.75),
+        )
+        arc_hi_pairs = (
+            (0.65, 0.50), (0.75, 0.50), (0.80, 0.50), (0.90, 0.50), (1.00, 0.50),
+            (0.80, 0.25), (0.90, 0.25), (1.00, 0.25), (0.75, 0.75), (0.80, 0.75),
+            (0.90, 0.75), (1.00, 0.75), (1.00, 0.80),
+        )
+        main_sk = main_mesh.data.shape_keys
+        has_jaw_key = main_sk is not None and "jawOpen" in main_sk.key_blocks
 
-        def _solve_arc_pass(hard_floor: bool = False) -> None:
-            for w_j, w_t in mid_pairs:
-                w_arc = 4.0 * w_t * (1.0 - w_t)
+        def _arc_weight(w_j: float, w_t: float, high: bool) -> float:
+            w = 4.0 * w_t * (1.0 - w_t)
+            if high:
+                w *= max(0.0, min(1.0, (w_j - 0.5) * 2.0))
+            return w
+
+        def _pick_in_interval(target: float, lo: float, hi: float) -> float:
+            if lo > hi:
+                return 0.5 * (lo + hi)
+            return max(lo, min(hi, target))
+
+        def _collect_arc_bounds(pairs, high: bool, base_dz: List[float], hard_floor: bool):
+            lo = [-1e9] * n_tg
+            hi = [1e9] * n_tg
+            for w_j, w_t in pairs:
+                w_pair = _arc_weight(w_j, w_t, high)
+                if w_pair <= 1e-4:
+                    continue
+                w_full = 4.0 * w_t * (1.0 - w_t)
                 lt_bite_z_t = lt_bite_z_rest + w_j * (lt_bite_z_jaw - lt_bite_z_rest)
                 lt_back_t = lt_back_rest + w_j * (lt_back_jaw - lt_back_rest)
                 lt_front_t = lt_front_rest + w_j * (lt_front_jaw - lt_front_rest)
+                up_lip_t = _up_lip_at(w_j)
+                lo_lip_t = _lo_lip_at(w_j)
                 for i, p0 in enumerate(basis_w):
                     p_lin = p0 + jaw_d[i] * w_j + to_d[i] * w_t
                     pf = p_lin.y * forward_sign
@@ -2625,39 +2740,62 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
                         continue
                     past_t = _smoothstep(lt_front_t + 0.0014, lt_front_t + 0.0050, pf)
                     req_floor_t = lt_bite_z_t + 0.00055
-                    req_floor_lip = min(req_floor_t, lo_lip_z_ref + 0.0006)
+                    req_floor_lip = min(req_floor_t, lo_lip_t + 0.0006)
                     req_floor = req_floor_t * (1.0 - past_t) + req_floor_lip * past_t
 
                     near_lip = pf >= (lip_outer_fwd - 0.007)
-                    raw_ceil = (min(up_lip_z_ref, ut_bite_z) if near_lip else ut_bite_z) - 0.00045
+                    raw_ceil = (min(up_lip_t, ut_bite_z) if near_lip else ut_bite_z) - 0.00045
                     req_ceil = max(raw_ceil, req_floor + 0.0006)
 
-                    z_cur = p_lin.z + w_arc * arc_dz[i]
-                    if z_cur < req_floor:
-                        arc_dz[i] += ((req_floor - z_cur) / w_arc) * in_teeth
-                    elif z_cur > req_ceil:
-                        arc_dz[i] -= ((z_cur - req_ceil) / w_arc) * in_teeth
+                    z_base = p_lin.z + w_full * base_dz[i]
+                    lo_b = in_teeth * (req_floor - z_base) / w_pair
+                    hi_b = in_teeth * (req_ceil - z_base) / w_pair
+                    if lo_b > lo[i]:
+                        lo[i] = lo_b
+                    if hi_b < hi[i]:
+                        hi[i] = hi_b
+            return lo, hi
 
-        _solve_arc_pass(hard_floor=False)
-        for _ in range(2):
-            nxt_dz = list(arc_dz)
-            for i in range(len(basis_w)):
-                nbs = tg_adj[i]
-                if nbs:
-                    avg_nb = sum(arc_dz[nb] for nb in nbs) / len(nbs)
-                    nxt_dz[i] = arc_dz[i] * 0.65 + avg_nb * 0.35
-            arc_dz = nxt_dz
-        _solve_arc_pass(hard_floor=True)
+        def _solve_arc_key(pairs, high: bool, base_dz: List[float]):
+            lo_soft, hi_soft = _collect_arc_bounds(pairs, high, base_dz, hard_floor=False)
+            dz = [_pick_in_interval(0.0, lo_soft[i], hi_soft[i]) for i in range(n_tg)]
+            for _ in range(2):
+                nxt_dz = list(dz)
+                for i in range(n_tg):
+                    nbs = tg_adj[i]
+                    if nbs:
+                        avg_nb = sum(dz[nb] for nb in nbs) / len(nbs)
+                        nxt_dz[i] = dz[i] * 0.65 + avg_nb * 0.35
+                dz = nxt_dz
+            lo_hard, hi_hard = _collect_arc_bounds(pairs, high, base_dz, hard_floor=True)
+            constrained = 0
+            infeasible = 0
+            for i in range(n_tg):
+                lo_i = max(lo_soft[i], lo_hard[i])
+                hi_i = min(hi_soft[i], hi_hard[i])
+                if lo_i > hi_i:
+                    infeasible += 1
+                if lo_i > -1e8 or hi_i < 1e8:
+                    constrained += 1
+                dz[i] = _pick_in_interval(dz[i], lo_i, hi_i)
+            return dz, constrained, infeasible
 
-        if max((abs(d) for d in arc_dz), default=0.0) > 1e-4:
-            arc_kb = tongue_obj.shape_key_add(name="ai_tongue_arc", from_mix=False)
+        arc_lo_dz, lo_constrained, lo_infeasible = _solve_arc_key(arc_lo_pairs, False, [0.0] * n_tg)
+        if has_jaw_key:
+            arc_hi_dz, hi_constrained, hi_infeasible = _solve_arc_key(arc_hi_pairs, True, arc_lo_dz)
+        else:
+            arc_hi_dz, hi_constrained, hi_infeasible = [0.0] * n_tg, 0, 0
+
+        def _write_arc_key(name: str, dz: List[float], expression: str, with_jaw: bool) -> bool:
+            if max((abs(d) for d in dz), default=0.0) <= 1e-4:
+                return False
+            arc_kb = tongue_obj.shape_key_add(name=name, from_mix=False)
             arc_kb.slider_min = 0.0
             arc_kb.slider_max = 1.0
             arc_kb.value = 0.0
             for i, p0 in enumerate(basis_w):
-                dz_clamped = max(-0.012, min(0.014, arc_dz[i]))
+                dz_clamped = max(-0.012, min(0.014, dz[i]))
                 arc_kb.data[i].co = tg_mw_inv @ Vector((p0.x, p0.y, p0.z + dz_clamped))
-
             fcurve = arc_kb.driver_add("value")
             drv = fcurve.driver
             drv.type = "SCRIPTED"
@@ -2670,16 +2808,57 @@ def _refine_tongue_out_shapekey(main_mesh: bpy.types.Object, analysis: Dict[str,
             tgt.id_type = "KEY"
             tgt.id = tg_sk
             tgt.data_path = 'key_blocks["tongueOut"].value'
-            drv.expression = "4.0 * max(0.0, min(1.0, v)) * (1.0 - max(0.0, min(1.0, v)))"
+            if with_jaw:
+                jvar = drv.variables.new()
+                jvar.name = "j"
+                jvar.type = "SINGLE_PROP"
+                jtgt = jvar.targets[0]
+                jtgt.id_type = "KEY"
+                jtgt.id = main_sk
+                jtgt.data_path = 'key_blocks["jawOpen"].value'
+            drv.expression = expression
+            return True
+
+        _cv = "max(0.0, min(1.0, v))"
+        wrote_lo = _write_arc_key(
+            "ai_tongue_arc", arc_lo_dz,
+            "4.0 * %s * (1.0 - %s)" % (_cv, _cv), False)
+        wrote_hi = False
+        if has_jaw_key:
+            wrote_hi = _write_arc_key(
+                "ai_tongue_arc_jaw", arc_hi_dz,
+                "4.0 * %s * (1.0 - %s) * max(0.0, min(1.0, (j - 0.5) * 2.0))" % (_cv, _cv), True)
+        try:
+            main_mesh["afp_tongue_arc"] = json.dumps({
+                "low_pairs": [list(p) for p in arc_lo_pairs],
+                "high_pairs": [list(p) for p in arc_hi_pairs] if has_jaw_key else [],
+                "low": {
+                    "constrained": lo_constrained, "infeasible": lo_infeasible,
+                    "min_mm": round(min(arc_lo_dz, default=0.0) * 1000.0, 3),
+                    "max_mm": round(max(arc_lo_dz, default=0.0) * 1000.0, 3),
+                    "written": wrote_lo,
+                },
+                "high": {
+                    "constrained": hi_constrained, "infeasible": hi_infeasible,
+                    "min_mm": round(min(arc_hi_dz, default=0.0) * 1000.0, 3),
+                    "max_mm": round(max(arc_hi_dz, default=0.0) * 1000.0, 3),
+                    "written": wrote_hi,
+                },
+            }, ensure_ascii=False)
+        except Exception:
+            pass
 
 
 def _refine_mouth_smile_shapekeys(main_mesh: bpy.types.Object, analysis: Dict[str, Any]) -> None:
-    """Keep baked mouthSmileLeft / mouthSmileRight natural and anatomically proportioned:
+    """Keep baked mouthSmileLeft / mouthSmileRight natural, anatomically proportioned and crease-free:
 
-    1. Prevents lower-chin pinch (smiling uses zygomaticus/cheek muscles, never yanking the bony chin
-       tip upward into a V-point on small-chinned stylized heads).
-    2. Caps excessive vertical corner-yank anisotropy (`dz >> dx`) so corners widen smoothly outward
+    1. Caps excessive vertical corner-yank anisotropy (`dz >> dx`) so corners widen smoothly outward
        and gently upward instead of forming sharp vertical Joker hooks.
+    2. Prevents lower-chin pinch with an idempotent magnitude cap (3.2.10 multiplied the delta by the
+       keep factor on every run, so re-running shrank the chin repeatedly).
+    3. 3.2.11 self-check: evaluates the combined smile pose with the face_diag crease metric and
+       damps the deltas around newly creased edges (left mouth-corner folds) until no new folds
+       remain; stores the report in `main_mesh["afp_smile_guard"]`.
     """
     sk = main_mesh.data.shape_keys
     if sk is None or "Basis" not in sk.key_blocks:
@@ -2696,7 +2875,11 @@ def _refine_mouth_smile_shapekeys(main_mesh: bpy.types.Object, analysis: Dict[st
     mouth_w = max(0.025, float(analysis["landmarks_summary"]["mouth_width"]))
 
     basis_w = [mw @ basis.data[i].co for i in range(len(basis.data))]
+    basis_np = np.array([tuple(p) for p in basis_w], dtype=float).reshape(-1, 3)
+    zs = basis_np[:, 2] if len(basis_np) else np.zeros(0)
 
+    smile_keys = []
+    per_side = {}
     for side, sk_name in (("L", "mouthSmileLeft"), ("R", "mouthSmileRight")):
         smile_kb = sk.key_blocks.get(sk_name)
         if smile_kb is None:
@@ -2722,30 +2905,76 @@ def _refine_mouth_smile_shapekeys(main_mesh: bpy.types.Object, analysis: Dict[st
         # Gently enhance lateral widening slightly when curbing excessive vertical yank
         x_scale = 1.12 if z_scale < 0.78 else 1.0
 
-        chin_lo = z_chin + 0.015 * head_h
-        chin_hi = z_chin + 0.165 * head_h
-        chin_span = max(chin_hi - chin_lo, 1e-5)
-
         for i in range(len(basis_w)):
             p0 = basis_w[i]
             p1 = mw @ smile_kb.data[i].co
             d = p1 - p0
             if d.length_squared < 1e-12:
                 continue
-
             # 1. Curb excessive vertical lift while keeping full natural lateral smile width
             if d.z > 0.0 and z_scale < 1.0:
                 d.z *= z_scale
             if d.x * side_sgn > 0.0 and x_scale != 1.0:
                 d.x *= x_scale
-
-            # 2. Protect bony lower chin from being squeezed upward into a sharp V-point!
-            if p0.z < chin_hi:
-                t = max(0.0, min(1.0, (p0.z - chin_lo) / chin_span))
-                chin_keep = t ** 1.65
-                d *= chin_keep
-
             smile_kb.data[i].co = mw_inv @ (p0 + d)
+
+        # 2. Idempotent chin protection: cap |delta| at d_ref * keep(z) below chin_hi.
+        delta_np = np.array(
+            [tuple((mw @ smile_kb.data[i].co) - basis_w[i]) for i in range(len(basis_w))],
+            dtype=float,
+        ).reshape(-1, 3)
+        delta_np, chin_info = cap_chin_delta(zs, delta_np, z_chin, head_h)
+        for i in range(len(basis_w)):
+            if delta_np[i].any():
+                smile_kb.data[i].co = mw_inv @ (basis_w[i] + Vector(tuple(delta_np[i])))
+        per_side[side] = {'z_scale': float(z_scale), 'x_scale': float(x_scale),
+                          'max_dx': float(max_dx), 'max_dz': float(max_dz),
+                          'chin_capped': int(chin_info['capped'])}
+        smile_keys.append((side, smile_kb))
+
+    if not smile_keys:
+        return
+
+    # 3. 3.2.11 crease self-check on the combined smile pose (same metric as face_diag).
+    polys = [tuple(p.vertices) for p in main_mesh.data.polygons]
+    if not polys or len(basis_np) == 0:
+        return
+    metric = FoldMetric(polys)
+    side_deltas = {}
+    for side, smile_kb in smile_keys:
+        side_deltas[side] = np.array(
+            [tuple((mw @ smile_kb.data[i].co) - basis_w[i]) for i in range(len(basis_w))],
+            dtype=float,
+        ).reshape(-1, 3)
+    combined = np.zeros_like(basis_np)
+    for arr in side_deltas.values():
+        combined += arr
+    new_delta, guard = damp_new_folds(basis_np, combined, metric, target=0)
+    change = new_delta - combined
+    changed = np.flatnonzero(np.linalg.norm(change, axis=1) > 1e-9)
+    if len(changed):
+        mags = {side: np.linalg.norm(arr, axis=1) for side, arr in side_deltas.items()}
+        total_mag = sum(mags.values())
+        for i in changed.tolist():
+            tmag = float(total_mag[i])
+            if tmag <= 1e-12:
+                continue
+            for side, smile_kb in smile_keys:
+                w_side = float(mags[side][i]) / tmag
+                if w_side <= 0.0:
+                    continue
+                d_new = side_deltas[side][i] + change[i] * w_side
+                smile_kb.data[i].co = mw_inv @ (basis_w[i] + Vector(tuple(d_new)))
+    report = {
+        'sides': per_side,
+        'guard': {k: v for k, v in guard.items() if k != 'fold_new_edges'},
+        'damped_verts': int(len(changed)),
+        'safe_slider_max': 1.2,
+    }
+    try:
+        main_mesh["afp_smile_guard"] = json.dumps(report, ensure_ascii=False)
+    except Exception:
+        pass
 
 
 def _remove_stale_mocap_head_rig(arm_obj: Optional[bpy.types.Object] = None) -> None:
@@ -3106,6 +3335,147 @@ def _restore_measured_jaw(main_mesh, parts, scene):
     return {"corrected":correction,"gap_gain_over_head":float(gain/h)}
 
 
+def _refine_mouth_close_shapekey(main_mesh, parts, scene):
+    """3.2.10: rebuild mouthClose when Faceit tears an open-mouth/beak asset or leaves
+    a visibly open rest mouth unclosed. The closure is the measured jaw hinge reversed
+    (same lip weights/pivot as jawOpen), so it is additive with jawOpen and never folds."""
+    if not main_mesh.get("afp_mouth_repaired"):
+        return None
+    attr = main_mesh.data.attributes.get("afp_jaw_weight")
+    sides = main_mesh.data.attributes.get("afp_lip_side")
+    if attr is None or sides is None:
+        return None
+    weights = np.array([a.value for a in attr.data], dtype=float)
+    side = np.array([a.value for a in sides.data], dtype=int)
+    upper = np.flatnonzero(side == 1).tolist(); lower = np.flatnonzero(side == -1).tolist()
+    if min(len(upper), len(lower)) < 2:
+        return None
+    keys = main_mesh.data.shape_keys
+    if keys is None or not keys.use_relative or keys.key_blocks.get("jawOpen") is None:
+        return None
+    forward = float(main_mesh["afp_mouth_forward"])
+    pivot = np.array(main_mesh["afp_jaw_pivot"], dtype=float)
+    angle = float(main_mesh["afp_jaw_angle"])
+    h = float(main_mesh["afp_mouth_head_h"]); cx = float(main_mesh["afp_mouth_cx"])
+    raw = main_mesh.get("afp_jaw_matrix")
+    repair_matrix = Matrix([list(raw)[i:i+4] for i in range(0, 16, 4)]) if raw is not None else main_mesh.matrix_world.copy()
+    frame = repair_matrix @ main_mesh.matrix_world.inverted()
+    def read_world(obj, key):
+        p = np.array([tuple(frame @ obj.matrix_world @ v.co) for v in key.data], dtype=float)
+        p[:, 1] *= forward
+        return p
+    def write_world(obj, key, coords):
+        pts = coords.copy(); pts[:, 1] *= forward
+        inv = (frame @ obj.matrix_world).inverted()
+        for v, co in zip(key.data, pts):
+            v.co = inv @ Vector(co.tolist())
+    muc_idx = {i for i, m in enumerate(main_mesh.data.materials) if m and "mucosa" in m.name.lower()}
+    if not muc_idx:
+        return None
+    basis = keys.reference_key; jaw = keys.key_blocks["jawOpen"]
+    p = read_world(main_mesh, basis)
+    if len(p) != len(weights):
+        return None
+    rim = p[upper + lower]
+    zc = 0.5 * (float(rim[:, 2].min()) + float(rim[:, 2].max()))
+    xspan = float(rim[:, 0].max() - rim[:, 0].min())
+    half_x = max(0.085 * h, 0.36 * xspan); half_z = 0.10 * h; step = 0.005 * h
+    xs = np.arange(cx - half_x, cx + half_x + 1e-9, step)
+    zs = np.arange(zc - half_z, zc + half_z + 1e-9, step)
+    sub_polys = []; sub_mats = []
+    for pg in main_mesh.data.polygons:
+        sub_polys.append([int(v) for v in pg.vertices])
+        sub_mats.append(1 if pg.material_index in muc_idx else 0)
+    if not sub_polys:
+        return None
+    fwd = Vector((0.0, forward, 0.0)); rd = -fwd
+    front_coord = float(p[:, 1].max()) + 0.05 * h
+    ray_len = max(1e-3, 2.0 * (float(p[:, 1].max()) + 0.1 * h))
+    def visible_mucosa_frac(q):
+        pts = q.copy(); pts[:, 1] *= forward
+        verts = [Vector(pts[i]) for i in range(len(pts))]
+        bvh = BVHTree.FromPolygons(verts, sub_polys, all_triangles=False)
+        n = 0
+        for x in xs:
+            for z in zs:
+                origin = Vector((float(x), forward * front_coord, float(z)))
+                hit = bvh.ray_cast(origin, rd, ray_len)
+                if hit[0] is not None and sub_mats[hit[2]] == 1:
+                    n += 1
+        return n * (step ** 2) / (h * h)
+    from .jaw_geometry import deformation_damage
+    tri = [list(pg.vertices) for pg in main_mesh.data.polygons]
+    region = np.flatnonzero((weights > 0.01) | (side != 0))
+    def rotate(pts, theta):
+        return rotate_jaw(pts, pivot, theta, weights)
+    rest_frac = visible_mucosa_frac(p)
+    close = keys.key_blocks.get("mouthClose")
+    old = read_world(main_mesh, close) if close is not None else None
+    old_frac = visible_mucosa_frac(old) if old is not None else rest_frac
+    base_theta = -0.25 * angle
+    dmg_base = deformation_damage(p, rotate(p, base_theta), tri, region)
+    dmg_close = deformation_damage(p, old, tri, region) if old is not None else None
+    torn = bool(dmg_close is not None and (
+        dmg_close["max_stretch"] > max(6.0, 1.8 * dmg_base["max_stretch"]) or
+        (dmg_close["flipped"] >= 10 and dmg_close["flipped"] >= 2 * max(dmg_base["flipped"], 1))))
+    rest_open = rest_frac > 0.002
+    unclosed = bool(rest_open and old_frac > 0.5 * rest_frac)
+    if not (torn or unclosed):
+        return {"replaced": False, "torn": False, "rest_frac": float(rest_frac),
+                "old_frac": float(old_frac), "theta_deg": 0.0}
+    flip_limit = max(6, 2 * int(dmg_base["flipped"]))
+    stretch_limit = max(4.5, 1.45 * float(dmg_base["max_stretch"]))
+    open_deg = math.degrees(angle)
+    lo = max(2.0, 0.12 * open_deg); hi = min(24.0, 0.65 * open_deg)
+    thetas = [float(t) for t in np.arange(-hi, -lo + 1e-9, 0.5)]
+    if not thetas:
+        thetas = [-0.35 * open_deg]
+    best = None
+    for deg in thetas:
+        q = rotate(p, math.radians(deg))
+        dmg = deformation_damage(p, q, tri, region)
+        if dmg["flipped"] > flip_limit or dmg["max_stretch"] > stretch_limit:
+            continue
+        frac = visible_mucosa_frac(q)
+        score = frac + 1e-9 * abs(deg)
+        if best is None or score < best[0]:
+            best = (score, deg, frac, dmg)
+    if best is None:
+        deg = -0.35 * open_deg
+        q = rotate(p, math.radians(deg))
+        best = (visible_mucosa_frac(q), deg, visible_mucosa_frac(q),
+                deformation_damage(p, q, tri, region))
+    _, best_deg, new_frac, best_dmg = best
+    theta = math.radians(best_deg)
+    if close is None:
+        main_mesh.shape_key_add(name="mouthClose", from_mix=False)
+        close = keys.key_blocks["mouthClose"]
+    close.relative_key = basis; close.vertex_group = ""; close.mute = False
+    write_world(main_mesh, close, rotate(p, theta))
+    if jaw.relative_key != basis:
+        jaw.relative_key = basis
+    for obj in parts:
+        if obj.name not in ("AI_Lower_Teeth", "AI_Tongue"):
+            continue
+        sk = obj.data.shape_keys
+        if sk is None or sk.reference_key is None:
+            continue
+        kb = sk.key_blocks.get("mouthClose")
+        if kb is None:
+            continue
+        ratio = 1.0 if obj.name == "AI_Tongue" else 0.75
+        ref = sk.reference_key
+        kb.relative_key = ref; kb.vertex_group = ""; kb.mute = False
+        xyz = read_world(obj, ref)
+        write_world(obj, kb, rotate_jaw(xyz, pivot, theta * ratio))
+    report = {"replaced": True, "torn": torn, "unclosed": unclosed,
+              "rest_frac": float(rest_frac), "old_frac": float(old_frac),
+              "new_frac": float(new_frac), "theta_deg": float(best_deg),
+              "damage": best_dmg}
+    main_mesh["afp_mouth_close_fix"] = json.dumps(report, ensure_ascii=False)
+    return report
+
+
 def _validate_native_jaw_input(context, main_mesh, parts):
     """Run Faceit's real live processor and measure *evaluated* vertices, not just key names.
     No UDP connection or hardware is used. Restore all touched values afterwards.
@@ -3314,6 +3684,72 @@ def sanitize_eyeball_shape_keys(analysis: Dict[str, Any]) -> Dict[str, Any]:
     return result
 
 
+def refine_bound_mouth(context, main_mesh, do_smile=True, do_mouth_close=True, do_tongue=True):
+    """3.2.11 incremental mouth refinement on an already bound/baked character (no re-bind).
+
+    Re-runs the saved-analysis post-bake passes in place:
+      - `_refine_mouth_smile_shapekeys` (smile clamp + idempotent chin cap + crease guard)
+      - `_refine_mouth_close_shapekey` (rebuild mouthClose only when torn / unclosed)
+      - `_refine_tongue_out_shapekey` (multi-jaw tongue corridor + jawOpen grounding)
+    Topology is unchanged and every pass is idempotent (a second run changes nothing).
+    """
+    if main_mesh is None or main_mesh.type != "MESH":
+        raise ValueError("需要人物主网格。")
+    if main_mesh.data.shape_keys is None or "Basis" not in main_mesh.data.shape_keys.key_blocks:
+        raise ValueError("主网格没有已烘焙的形态键；请先完成第 4 步绑定与烘焙。")
+    scene = context.scene
+    props = getattr(scene, "ai_face_prep", None)
+    try:
+        analysis = json.loads(props.analysis_json) if (props is not None and props.analysis_json) else {}
+    except (TypeError, ValueError):
+        analysis = {}
+    if not isinstance(analysis, dict) or not analysis.get("head_bounds") or not analysis.get("mouth"):
+        raise ValueError("缺少可用的原始分析记录（Scene.ai_face_prep.analysis_json）；不能在已绑定网格上重新分析。")
+    if analysis.get("mesh_name") != main_mesh.name:
+        raise ValueError("保存的分析记录属于 %r，与当前网格 %r 不匹配。" % (analysis.get("mesh_name"), main_mesh.name))
+    if not main_mesh.get("afp_mouth_repaired"):
+        raise ValueError("当前主网格不是面灵已修复口部的角色（缺少 afp_mouth_repaired）。")
+    parts = [o for o in (scene.objects.get(n) for n in ("AI_Upper_Teeth", "AI_Lower_Teeth", "AI_Tongue")) if o is not None]
+    report: Dict[str, Any] = {}
+    notes = []
+    if do_smile:
+        _refine_mouth_smile_shapekeys(main_mesh, analysis)
+        try:
+            g = json.loads(main_mesh.get("afp_smile_guard", "{}") or "{}")
+        except (TypeError, ValueError):
+            g = {}
+        guard = g.get("guard", {}) if isinstance(g, dict) else {}
+        report["smile"] = g
+        notes.append("微笑防折 %s→%s（阻尼 %s 点）" % (
+            guard.get("fold_new_before", "-"), guard.get("fold_new_after", "-"), g.get("damped_verts", 0)))
+    if do_mouth_close:
+        close = _refine_mouth_close_shapekey(main_mesh, parts, scene)
+        report["mouth_close"] = close
+        if close is None:
+            notes.append("mouthClose 跳过（无口部属性/无闭合风险）")
+        elif close.get("replaced"):
+            notes.append("mouthClose 已重建 θ=%.1f°" % float(close.get("theta_deg", 0.0)))
+        else:
+            notes.append("mouthClose 无需重建")
+    if do_tongue:
+        if main_mesh.get("afp_no_tongue") or scene.objects.get("AI_Tongue") is None:
+            report["tongue"] = {"skipped": True}
+            notes.append("舌走廊跳过（无舌头）")
+        else:
+            _refine_tongue_out_shapekey(main_mesh, analysis)
+            try:
+                tc = json.loads(main_mesh.get("afp_tongue_corridor", "{}") or "{}")
+            except (TypeError, ValueError):
+                tc = {}
+            report["tongue"] = tc
+            notes.append("舌走廊多 jaw 采样 %s，修正 %s 点（最大 %.1fmm）" % (
+                tc.get("samples", []), tc.get("trimmed", 0), tc.get("max_trim_mm", 0.0)))
+    main_mesh["afp_mouth_refine"] = json.dumps(report, ensure_ascii=False)
+    main_mesh.data.update()
+    msg = "精修已绑定口部完成（未重绑）：" + "；".join(notes)
+    return {"report": report, "message": msg}
+
+
 def run_mianling_rig_bind_and_bake(context, main_mesh, analysis,
                                  bake_arkit_shapekeys=True, keep_mianling_rig_active=False):
     from .coexistence import require_own_target
@@ -3487,6 +3923,7 @@ def _run_mianling_rig_bind_and_bake(
             _sync_fn()
         _refine_mouth_smile_shapekeys(main_mesh, analysis)
         _restore_measured_jaw(main_mesh, parts, scene)
+        _refine_mouth_close_shapekey(main_mesh, parts, scene)
         if not main_mesh.get("afp_no_tongue"):
             _refine_tongue_out_shapekey(main_mesh, analysis)
         jaw_validation = _validate_native_jaw_input(context,main_mesh,parts)

@@ -787,6 +787,14 @@ class MocapImporterBase(FaceRegionsBaseProperties, SmoothBaseProperties):
     def _get_engine_specific_settings(self, context):
         self.engine_settings = context.scene.mianling_live_mocap_settings.get(self.engine_name)
 
+    def _prepare_import_metadata(self, context) -> bool:
+        """Resolve file-driven import settings (frame rate / solver).
+
+        Called from both invoke() and execute(), so headless EXEC_DEFAULT imports
+        get the same metadata resolution as the interactive dialog.
+        """
+        return True
+
     def _get_mocap_importer(self) -> MocapBase:
         return MocapBase()
 
@@ -810,25 +818,8 @@ class MocapImporterBase(FaceRegionsBaseProperties, SmoothBaseProperties):
             return {'CANCELLED'}
         self.filename = self._get_clean_filename(self.engine_settings.filename)
         if self.engine_name == 'A2F':
-            if getattr(self, "a2f_solver", None):
-                with open(self.engine_settings.filename, 'r') as f:
-                    data = json.load(f)
-                    if "exportFps" in data:
-                        self.record_frame_rate = data.get("exportFps")
-                        numPoses = data["numPoses"]
-                        if numPoses == 52:
-                            setattr(self, "a2f_solver", 'ARKIT')
-                            setattr(self, "found_solver", 'ARKIT')
-                        elif numPoses == 46:
-                            setattr(self, "a2f_solver", 'A2F')
-                            setattr(self, "found_solver", 'A2F')
-                        else:
-                            self.report(
-                                {'ERROR'},
-                                "It looks like you used a blendshape solver that is unknown in Faceit. Please reach out through discord or blendermarket for support.")
-                            return {'CANCELLED'}
-                if self.a2f_solver == 'ARKIT':
-                    self.can_bake_control_rig = True
+            if not self._prepare_import_metadata(context):
+                return {'CANCELLED'}
         elif self.engine_name == 'EPIC':
             # Read the frame rate from the file:
             with open(self.engine_settings.filename) as csvfile:
@@ -1204,6 +1195,10 @@ class MocapImporterBase(FaceRegionsBaseProperties, SmoothBaseProperties):
         if not raw_animation_data:
             self.report({'ERROR'}, "未找到记录数据。")
             return {'CANCELLED'}
+        if self.engine_name == 'A2F':
+            if not self._prepare_import_metadata(context):
+                futils.restore_scene_state(context, state_dict)
+                return {'CANCELLED'}
         for obj in context.scene.objects:
             futils.set_hidden_state_object(obj, False, False)
         if context.object is not None:

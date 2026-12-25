@@ -149,6 +149,47 @@ class MIANLING_OT_ImportA2FMocap(MocapImporterBase, bpy.types.Operator):
         self.animate_head_rotation = False
         self.found_solver = False
 
+    def _prepare_import_metadata(self, context) -> bool:
+        """Resolve exportFps / numPoses from the A2F JSON.
+
+        Called from both invoke() (interactive dialog) and execute() (headless
+        EXEC_DEFAULT), because EXEC_DEFAULT skips invoke().
+        """
+        if not getattr(self, "a2f_solver", None):
+            return True
+        filename = self.engine_settings.filename if self.engine_settings else None
+        if not filename:
+            self.report({'ERROR'}, 'Mocap 文件未设置或无效')
+            return False
+        with open(filename, 'r') as f:
+            data = json.load(f)
+        if "exportFps" in data:
+            try:
+                fps = float(data.get("exportFps"))
+                if fps > 0:
+                    self.record_frame_rate = fps
+            except (TypeError, ValueError):
+                pass
+        numPoses = data.get("numPoses")
+        if numPoses is None:
+            weightMat = data.get("weightMat")
+            if isinstance(weightMat, list) and weightMat and isinstance(weightMat[0], list):
+                numPoses = len(weightMat[0])
+        if numPoses == 52:
+            setattr(self, "a2f_solver", 'ARKIT')
+            setattr(self, "found_solver", 'ARKIT')
+        elif numPoses == 46:
+            setattr(self, "a2f_solver", 'A2F')
+            setattr(self, "found_solver", 'A2F')
+        elif numPoses is not None:
+            self.report(
+                {'ERROR'},
+                "It looks like you used a blendshape solver that is unknown in Faceit. Please reach out through discord or blendermarket for support.")
+            return False
+        if self.a2f_solver == 'ARKIT':
+            self.can_bake_control_rig = True
+        return True
+
     def _get_mocap_importer(self):
         return A2FMocapImporter()
 

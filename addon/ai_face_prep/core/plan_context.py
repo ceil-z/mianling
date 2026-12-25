@@ -3,7 +3,7 @@ from copy import deepcopy
 from .feature_controls import DEFAULT, descriptions
 from .eye_optics import prepare_eye_plan
 
-SCHEMA="3.2.5"
+SCHEMA="3.2.11"
 EYE_ANATOMY=("eye_radius_scale","iris_diameter_ratio","pupil_ratio")
 ORAL_ANATOMY=("lip_parting_mm","jaw_arch_squareness","teeth_width_scale","teeth_height_scale",
              "teeth_count_per_arch","tongue_width_scale","tongue_length_scale")

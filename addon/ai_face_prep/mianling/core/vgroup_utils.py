@@ -73,12 +73,14 @@ def remove_zero_weights_from_verts(obj, thresh=0.0) -> None:
                 pass
 
 
-def cleanup_vertex_groups(obj, context: Context = None, limit=0.0, keep_single=False):
+def cleanup_vertex_groups(obj, context: Context = None, limit=0.0, keep_single=False, group_select_mode='ALL'):
     """Remove vertex group assignments which are not required
         Parameters:
             group_select_mode (enum in [], (optional)) Subset, Define which subset of groups shall be used
             limit (float in [0, 1], (optional)) Limit, Remove vertices which weight is below or equal to this limit
             keep_single (boolean, (optional)) Keep Single, Keep verts assigned to at least one group when cleaning
+        Note: 3.2.11 added `group_select_mode`; pass 'BONE_DEFORM' to avoid touching non-bone groups
+              such as `mianling_main` / `DEF-*` (group_select_mode='ALL' cleans them too).
     """
     if context is None:
         context = bpy.context
@@ -86,11 +88,11 @@ def cleanup_vertex_groups(obj, context: Context = None, limit=0.0, keep_single=F
         context_override = bpy.context.copy()
         context_override['object'] = obj
         context_override['active_object'] = obj
-        bpy.ops.object.vertex_group_clean(context_override, group_select_mode='ALL',
+        bpy.ops.object.vertex_group_clean(context_override, group_select_mode=group_select_mode,
                                           limit=limit, keep_single=keep_single)
     else:
         with context.temp_override(object=obj, active_object=obj):
-            bpy.ops.object.vertex_group_clean(group_select_mode='ALL', limit=limit, keep_single=keep_single)
+            bpy.ops.object.vertex_group_clean(group_select_mode=group_select_mode, limit=limit, keep_single=keep_single)
 
 
 def get_vertex_groups_from_objects(objects=None) -> list:
