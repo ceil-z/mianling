@@ -273,12 +273,15 @@ class DiagnosticsTests(unittest.TestCase):
         self.assertEqual(parse_json_maybe("{bad json"), "{bad json")
 
     def test_resolve_report_path(self):
-        p = resolve_report_path("//mianling_diagnostics.json", blend_file="C:/work/char.blend")
-        self.assertEqual(Path(p), Path("C:/work/mianling_diagnostics.json"))
-        p2 = resolve_report_path("mianling.json", blend_file="C:/work/char.blend", cwd="C:/cwd")
-        self.assertEqual(Path(p2), Path("C:/cwd/mianling.json"))
-        p3 = resolve_report_path("", blend_file="", cwd="C:/cwd")
-        self.assertEqual(Path(p3), Path("C:/cwd/mianling_diagnostics.json"))
+        root = Path(tempfile.gettempdir()) / "ml_report_paths"
+        blend = str(root / "char.blend")
+        cwd = str(root / "cwd")
+        p = resolve_report_path("//mianling_diagnostics.json", blend_file=blend)
+        self.assertEqual(Path(p), root / "mianling_diagnostics.json")
+        p2 = resolve_report_path("mianling.json", blend_file=blend, cwd=cwd)
+        self.assertEqual(Path(p2), Path(cwd) / "mianling.json")
+        p3 = resolve_report_path("", blend_file="", cwd=cwd)
+        self.assertEqual(Path(p3), Path(cwd) / "mianling_diagnostics.json")
 
     def test_plugin_version_from_manifest(self):
         self.assertEqual(plugin_version(str(Path(__file__).resolve().parents[1])), "3.2.11")
